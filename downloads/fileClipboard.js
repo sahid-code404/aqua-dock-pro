@@ -1,22 +1,30 @@
-// User-triggered folder-stack file copy integration.
+// Narrow, user-triggered clipboard helper for folder-stack Copy actions.
+// Writes standard RFC 2483 `text/uri-list` bytes via St.Clipboard.set_content().
 
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
-import { FILE_LIST_MIME, fileListPayload } from './fileClipboardPayload.js';
+export function buildFileUriListPayload(uris) {
+    if (!Array.isArray(uris) || uris.length === 0) return '';
+    const safe = [];
+    for (const raw of uris) {
+        if (typeof raw !== 'string') continue;
+        const uri = raw.trim();
+        if (!uri || /[\r\n\0]/.test(uri)) continue;
+        safe.push(uri);
+    }
+    return safe.length > 0 ? `${safe.join('\r\n')}\r\n` : '';
+}
 
-/**
- * Copies a Gio.File reference to the desktop clipboard formatted as a text/uri-list payload.
- *
- * @param {Gio.File|null} file - GIO file instance to copy.
- * @returns {boolean} True if file URI list payload was successfully written to the clipboard.
- */
 export function copyFileToClipboard(file) {
-    const payload = fileListPayload([file?.get_uri?.()]);
+    const uri = file?.get_uri?.();
+    const payload = buildFileUriListPayload(uri ? [uri] : []);
     if (!payload) return false;
-
-    const bytes = GLib.Bytes.new(new TextEncoder().encode(payload));
+    const bytes = new GLib.Bytes(new TextEncoder().encode(payload));
     St.Clipboard.get_default().set_content(
-        St.ClipboardType.CLIPBOARD, FILE_LIST_MIME, bytes);
+        St.ClipboardType.CLIPBOARD,
+        'text/uri-list',
+        bytes
+    );
     return true;
 }

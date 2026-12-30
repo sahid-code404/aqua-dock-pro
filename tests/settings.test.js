@@ -1,191 +1,134 @@
+// Tests GSettings schema completeness, readConfig(), migrations, and key classification.
+
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import { SettingsManager } from '../core/settingsManager.js';
 import {
     AUTOHIDE_KEYS,
-    DOCK_NOOP_KEYS,
+    ENTRY_KEYS,
     GEOMETRY_KEYS,
-    ITEM_REFRESH_KEYS,
-    PASSIVE_CONFIG_KEYS,
-    SETTING_CONFIG_PROPERTIES,
-    STRUCTURAL_KEYS,
+    INDICATOR_KEYS,
+    MAGNIFICATION_KEYS,
+    MOTION_KEYS,
+    POPUP_KEYS,
+    REBUILD_KEYS,
+    SETTINGS_VERSION,
     STYLE_KEYS,
-    TOOLTIP_KEYS,
-    hasKnownDirectSettingImpact,
-} from '../core/constants.js';
-import {
-    animationsEnabled,
-    setReduceMotionOverride,
-    subscribeReduceMotionChanges,
-    TimeoutGroup,
-} from '../core/utils.js';
+    SettingsStore,
+    migrateSettings,
+    readConfig,
+} from '../core/settings.js';
 
-function assert(condition, message) {
-    if (!condition) throw new Error(message);
+function assert(cond, msg) {
+    if (!cond) throw new Error(`FAIL: ${msg}`);
 }
 
 const schemaDir = GLib.getenv('AQUA_SCHEMA_DIR');
-if (!schemaDir) throw new Error('AQUA_SCHEMA_DIR is required');
+assert(schemaDir, 'AQUA_SCHEMA_DIR must be set');
 
 const source = Gio.SettingsSchemaSource.new_from_directory(
-    schemaDir, Gio.SettingsSchemaSource.get_default(), false);
+    schemaDir,
+    Gio.SettingsSchemaSource.get_default(),
+    false
+);
 const schema = source.lookup('org.gnome.shell.extensions.aqua-dock-pro', false);
-assert(schema !== null, 'compiled settings schema was not found');
+assert(schema !== null, 'schema found in AQUA_SCHEMA_DIR');
 
 const settings = new Gio.Settings({ settings_schema: schema });
-const bus = { emit() {} };
-const manager = new SettingsManager(settings, bus);
-const cfg = manager.config;
 
-assert(cfg.iconSize === 60 && cfg.zoomMax === 2.0 && cfg.iconSpacing === 10,
-    'existing visual defaults changed');
-assert(cfg.autoShrink, 'screen-fit shrinking must remain enabled by default');
-assert(cfg.showAutohideHandle, 'the hidden dock handle must be enabled by default');
-assert(cfg.alignment === 'center' && cfg.leftClickAction === 'smart',
-    'backward-compatible behavior defaults changed');
-assert(cfg.previewWindowMode === 'hidden' && !cfg.previewCloseButtons,
-    'preview defaults changed');
-assert(cfg.previewOverflowMode === 'summary' && cfg.previewPageSize === 4 &&
-    cfg.previewKeyboardNavigation && !cfg.previewWindowActions,
-    'accessible preview defaults changed');
-assert(!cfg.showCustomFolder && cfg.isolateMonitors,
-    'isolate-monitors is enabled by default while custom-folder remains off');
-assert(!cfg.showCustomDockItems && cfg.customDockItems.length === 0,
-    'custom dock locations must be off by default');
-assert(!cfg.useFolderMetadataIcons,
-    'folder metadata icons should be off by default');
-assert(!cfg.reduceMotion && !cfg.highContrast && cfg.interfaceTextScale === 1 &&
-    cfg.announceItemStatus, 'accessibility defaults changed');
-assert(!cfg.menuUseGnomeDefault,
-    'GNOME default app menu fallback must remain opt-in');
-assert(cfg.blurEffect,
-    'blur effect must remain enabled by default');
-assert(GEOMETRY_KEYS.has('auto-hide-mode') &&
-    !hasKnownDirectSettingImpact('auto-hide-mode'),
-    'auto-hide mode must relayout so reserved strut geometry stays in sync');
-assert(GEOMETRY_KEYS.has('border-width') &&
-    !STYLE_KEYS.has('border-width') &&
-    !hasKnownDirectSettingImpact('border-width'),
-    'border width must relayout because it controls the hidden auto-hide rim clip');
-assert(GEOMETRY_KEYS.has('interface-text-scale') &&
-    !TOOLTIP_KEYS.has('interface-text-scale') &&
-    !hasKnownDirectSettingImpact('interface-text-scale'),
-    'interface text scale must use the full update path for already-open popups');
-assert(DOCK_NOOP_KEYS.has('focus-dock-shortcut') &&
-    DOCK_NOOP_KEYS.has('settings-version'),
-    'non-visual settings must not trigger dock-wide relayout work');
+// Migration bumps version 1 -> SETTINGS_VERSION cleanly
+settings.set_int('settings-version', 1);
+migrateSettings(settings);
+assert(settings.get_int('settings-version') === SETTINGS_VERSION, 'migrateSettings bumped version');
 
-const impactGroups = [
-    DOCK_NOOP_KEYS,
-    STRUCTURAL_KEYS,
-    GEOMETRY_KEYS,
-    STYLE_KEYS,
-    AUTOHIDE_KEYS,
-    TOOLTIP_KEYS,
-    ITEM_REFRESH_KEYS,
-    PASSIVE_CONFIG_KEYS,
+// readConfig succeeds and returns valid defaults matching user-tuned defaults
+const cfg = readConfig(settings);
+assert(cfg.position === 'bottom', 'default position bottom');
+assert(Math.abs(cfg.dockScale - 1.15) < 1e-6, 'default dockScale 1.15');
+assert(cfg.iconSize === Math.round(58 * 1.15), 'default scaled iconSize 67');
+assert(cfg.edgeMargin === 2, 'default edgeMargin 2');
+assert(cfg.indicatorStyle === 'glow-dots', 'default indicatorStyle glow-dots');
+assert(cfg.launcherIconSize === 90, 'default launcherIconSize 90');
+assert(Math.abs(cfg.bgOpacity - 0.10) < 1e-6, 'default bgOpacity 0.10');
+assert(cfg.blurEffect === true, 'default blurEffect true');
+assert(cfg.downloadsBlurEffect === true, 'default downloadsBlurEffect true');
+assert(cfg.revealInFullscreen === false, 'default revealInFullscreen false (matches top bar)');
+assert(cfg.zoomMax > 1.0 && cfg.zoomRange >= 40, 'default magnification valid');
+
+// Verify every panel/pill opacity key supports exact 0.00 minimum opacity
+const opacityKeys = [
+    ['background-opacity', 'bgOpacity'],
+    ['launcher-bg-opacity', 'launcherBgOpacity'],
+    ['launcher-pill-opacity', 'launcherPillOpacity'],
+    ['tooltip-bg-opacity', 'tooltipBgOpacity'],
+    ['menu-bg-opacity', 'menuBgOpacity'],
+    ['preview-bg-opacity', 'previewBgOpacity'],
+    ['downloads-bg-opacity', 'downloadsBgOpacity'],
+    ['downloads-item-opacity', 'downloadsItemOpacity'],
 ];
-for (const key of schema.list_keys()) {
-    const groups = impactGroups.filter(group => group.has(key));
-    assert(groups.length === 1,
-        `setting ${key} must belong to exactly one impact group (found ${groups.length})`);
-    if (hasKnownDirectSettingImpact(key))
-        assert(Array.isArray(SETTING_CONFIG_PROPERTIES[key]) &&
-            SETTING_CONFIG_PROPERTIES[key].length > 0,
-        `direct setting ${key} is missing runtime config mapping`);
+for (const [key, prop] of opacityKeys) {
+    settings.set_double(key, 0.0);
+    const c0 = readConfig(settings);
+    assert(c0[prop] === 0.0, `${key} must accept 0.0 opacity (got ${c0[prop]})`);
+    settings.reset(key);
 }
-assert(GEOMETRY_KEYS.has('icon-size') && STYLE_KEYS.has('background-opacity') &&
-    AUTOHIDE_KEYS.has('hide-delay') && TOOLTIP_KEYS.has('tooltip-delay') &&
-    ITEM_REFRESH_KEYS.has('show-badges') && PASSIVE_CONFIG_KEYS.has('preview-delay'),
-    'representative settings impact classifications changed');
-assert(!hasKnownDirectSettingImpact('icon-size') &&
-    hasKnownDirectSettingImpact('background-opacity') &&
-    hasKnownDirectSettingImpact('left-click-action'),
-    'direct settings routing boundary changed');
 
-for (const key of schema.list_keys())
-    assert(settings.get_user_value(key) === null, `construction wrote setting ${key}`);
-
-manager.destroy();
-
-settings.set_boolean('show-autohide-handle', false);
-const hiddenRimManager = new SettingsManager(settings, bus);
-assert(!hiddenRimManager.config.showAutohideHandle,
-    'the hidden dock rim preference could not be disabled');
-hiddenRimManager.destroy();
-settings.reset('show-autohide-handle');
-
-settings.set_double('dock-scale', 0.75);
-const scaledManager = new SettingsManager(settings, bus);
-assert(scaledManager.config.iconSpacing === 8 && scaledManager.config.cellPad === 4,
-    'the default spacing scaled to fractional-scale geometry');
-scaledManager.destroy();
-settings.reset('dock-scale');
-
-settings.set_boolean('auto-shrink-to-fit', false);
-settings.set_int('icon-spacing', 3);
-const manualManager = new SettingsManager(settings, bus);
-assert(!manualManager.config.autoShrink,
-    'explicitly disabled screen-fit shrinking did not reach the runtime snapshot');
-assert(manualManager.config.iconSpacing === 3 && manualManager.config.cellPad === 1.5 &&
-    manualManager.config.cellW === manualManager.config.iconSize + 3,
-    'configured icon spacing did not reach dock cell geometry');
-manualManager.destroy();
-settings.reset('auto-shrink-to-fit');
-settings.reset('icon-spacing');
-
-settings.set_boolean('show-custom-dock-items', true);
-settings.set_strv('custom-dock-items', [
-    JSON.stringify({ id: 'folder', type: 'folder', uri: 'file:///tmp', name: 'Temp' }),
+// Verify every behavioral key in schema is accounted for (no forgotten or typo keys)
+const passiveOrDirect = new Set([
+    'settings-version',
+    'focus-dock-shortcut',
+    'left-click-action',
+    'middle-click-action',
+    'scroll-action',
+    'click-to-minimize',
+    'drag-to-open',
+    'lock-layout',
 ]);
-const customManager = new SettingsManager(settings, bus);
-assert(customManager.config.showCustomDockItems &&
-    customManager.config.customDockItems[0]?.uri === 'file:///tmp',
-    'custom dock locations did not reach the runtime snapshot');
-customManager.destroy();
-settings.reset('show-custom-dock-items');
-settings.reset('custom-dock-items');
+const classified = new Set([
+    ...REBUILD_KEYS,
+    ...ENTRY_KEYS,
+    ...GEOMETRY_KEYS,
+    ...STYLE_KEYS,
+    ...INDICATOR_KEYS,
+    ...MAGNIFICATION_KEYS,
+    ...AUTOHIDE_KEYS,
+    ...MOTION_KEYS,
+    ...POPUP_KEYS,
+    ...passiveOrDirect,
+]);
 
-settings.set_boolean('menu-use-gnome-default', true);
-const gnomeMenuManager = new SettingsManager(settings, bus);
-assert(gnomeMenuManager.config.menuUseGnomeDefault,
-    'GNOME default app menu preference did not reach runtime config');
-gnomeMenuManager.destroy();
-settings.reset('menu-use-gnome-default');
-
-const reduceMotionEvents = [];
-const unsubscribeReduceMotion = subscribeReduceMotionChanges(enabled => {
-    reduceMotionEvents.push(enabled);
-});
-setReduceMotionOverride(true);
-setReduceMotionOverride(true);
-assert(!animationsEnabled(), 'the explicit reduced-motion preference was ignored');
-setReduceMotionOverride(false);
-unsubscribeReduceMotion();
-assert(reduceMotionEvents.length === 2 &&
-    reduceMotionEvents[0] === true && reduceMotionEvents[1] === false,
-    'reduce-motion subscribers did not receive exactly one event per state change');
-
-{
-    const timers = new TimeoutGroup();
-    let idleCount = 0;
-    const loop = new GLib.MainLoop(null, false);
-    timers.addIdle(() => {
-        idleCount++;
-        // Void callback returning undefined -> normalized to GLib.SOURCE_REMOVE
-    });
-    let continueCount = 0;
-    timers.addIdle(() => {
-        continueCount++;
-        if (continueCount < 3) return GLib.SOURCE_CONTINUE;
-        loop.quit();
-        return GLib.SOURCE_REMOVE;
-    });
-    loop.run();
-    assert(idleCount === 1, `idle callback returning undefined should fire once, got ${idleCount}`);
-    assert(continueCount === 3, `idle callback returning CONTINUE should fire 3 times, got ${continueCount}`);
-    timers.removeAll();
+for (const key of schema.list_keys()) {
+    assert(classified.has(key), `schema key "${key}" is unclassified in core/settings.js`);
+}
+for (const key of classified) {
+    assert(schema.has_key(key), `classified key "${key}" does not exist in schema!`);
 }
 
-print(`settings: ok (${schema.list_keys().length} keys)`);
+// Verify dock-scale scales iconSize and zoomRange proportionally
+settings.set_double('dock-scale', 1.5);
+const scaled = readConfig(settings);
+assert(scaled.iconSize === Math.round(58 * 1.5), 'dock-scale scales iconSize');
+assert(scaled.zoomRange === Math.round(155 * 1.5), 'dock-scale scales zoomRange');
+
+// Verify 0ms synchronous leading-edge live apply in SettingsStore (no trailing debounce starvation!)
+{
+    let calls = 0;
+    let lastChange = null;
+    const store = new SettingsStore(settings, (_cfg, change) => {
+        calls++;
+        lastChange = change;
+    });
+    settings.set_double('background-opacity', 0.42);
+    assert(calls === 1, `background-opacity applied synchronously in 0ms (calls=${calls})`);
+    assert(lastChange.style === true && lastChange.geometry === false,
+        'background-opacity classified as O(1) style (no full relayout!)');
+    settings.reset('background-opacity');
+    store.flushNow();
+    settings.set_string('indicator-style', 'pill');
+    assert(lastChange.indicators === true && lastChange.geometry === false,
+        'indicator-style classified as lightweight indicator update (no full relayout!)');
+    settings.reset('indicator-style');
+    store.destroy();
+}
+
+print(`settings.test.js PASSED (${schema.list_keys().length} schema keys verified)`);

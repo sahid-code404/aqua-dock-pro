@@ -1,536 +1,271 @@
-// Dock entry model tracking app favorites, running apps, and system shortcuts.
+// Shared event-driven application & dock entry tracker.
+// Owned as a single instance by ExtensionManager and shared across all monitors.
 
 import Gio from 'gi://Gio';
 import Shell from 'gi://Shell';
 import * as AppFavorites from 'resource:///org/gnome/shell/ui/appFavorites.js';
 
-import { SignalGroup, appWindowsForConfig, logError } from '../core/utils.js';
 import { _ } from '../core/i18n.js';
-import { downloadsDir } from './fileService.js';
-import { LocationResolver } from './locationResolver.js';
+import {
+    SignalGroup,
+    TimeoutGroup,
+    appWindowsForConfig,
+    clamp,
+} from '../core/utils.js';
+import {
+    downloadsUri,
+    getCachedFileIcon,
+    getCachedThemedIcon,
+    LocationResolver,
+    TrashMonitor,
+} from './fileService.js';
+import { MountedDeviceStore } from './mountedDevices.js';
 
-let sharedAppState = null;
-let sharedLocations = null;
-let sharedLocationUsers = 0;
+export class AppTracker {
+    constructor({ getConfig, onTrashFull, notifications, onChange }) {
+        this._getConfig = getConfig;
+        this._onTrashFull = onTrashFull;
+        this._mountedDevices = null;
+        this._trashMonitor = null;
+        this._notifications = notifications;
+        this._onChange = onChange;
 
-class AppStateHub {
-    constructor() {
-        this._favorites = AppFavorites.getAppFavorites();
+        this._signals = new SignalGroup();
+        this._timers = new TimeoutGroup();
+        this._workspace = null;
+        this._pendingStructural = null;
+        this._appIconCache = new WeakMap();
+        this._locationResolver = new LocationResolver(() => this.scheduleNotify());
+
         this._appSystem = Shell.AppSystem.get_default();
-        this._subscribers = new Set();
-        this._optionalSignals = new SignalGroup();
-        this._windowSignals = new Map();
-        this._iconCache = new Map();
-        this._optionalActive = false;
-        this._optionalWorkspace = false;
-        this._optionalMonitor = false;
+        this._favorites = AppFavorites.getAppFavorites();
 
-        this._favoriteChangedId = this._favorites.connect('changed', () => this._emitAll());
-        this._installedChangedId = this._appSystem.connect('installed-changed', () => {
-            // Desktop-file updates are the point at which an application's icon
-            // identity can legitimately change. Share stable icons across docks
-            // between those events instead of asking Shell for fresh GIcons on
-            // every multi-monitor entry rebuild.
-            this._iconCache.clear();
-            this._emitAll();
+        this._signals.connect(this._favorites, 'changed', () => this.scheduleNotify());
+        this._signals.connect(this._appSystem, 'app-state-changed', () => this.scheduleNotify());
+        this._signals.connect(Shell.WindowTracker.get_default(), 'tracked-windows-changed',
+            () => this.scheduleNotify());
+        this._signals.connect(this._appSystem, 'installed-changed', () => {
+            this._appIconCache = new WeakMap();
+            this.scheduleNotify();
         });
-        this._appStateChangedId = this._appSystem.connect(
-            'app-state-changed', () => this._emitAll());
+
+        this._signals.connect(global.workspace_manager, 'active-workspace-changed', () => {
+            if (this._getConfig().isolateWorkspaces) this.scheduleNotify();
+        });
+        this._signals.connect(global.display, 'window-entered-monitor', () => {
+            if (this._getConfig().isolateMonitors) this.scheduleNotify();
+        });
     }
 
-    get favorites() { return this._favorites; }
-    get appSystem() { return this._appSystem; }
-    get empty() { return this._subscribers.size === 0; }
+    // Shell tracks window creation and removal. Workspace moves only affect the
+    // dock when they cross the current workspace and isolation is enabled.
+    _watchWorkspace(isolate) {
+        const workspace = isolate ? global.workspace_manager.get_active_workspace() : null;
+        if (workspace === this._workspace) return;
+        this._signals.disconnectFor(this._workspace);
+        this._workspace = workspace;
+        if (!workspace) return;
+        const changed = () => this.scheduleNotify();
+        this._signals.connect(workspace, 'window-added', changed);
+        this._signals.connect(workspace, 'window-removed', changed);
+    }
 
-    iconFor(app) {
-        const id = app?.get_id?.();
-        if (!id) {
-            try { return app?.get_icon?.() ?? null; }
-            catch { return null; }
+    scheduleNotify(structural = true) {
+        if (this._pendingStructural !== null) {
+            this._pendingStructural ||= structural;
+            return;
         }
-        if (this._iconCache.has(id)) return this._iconCache.get(id);
-        let icon = null;
-        try { icon = app.get_icon(); } catch {}
-        // A transient Shell lookup failure should not poison the shared cache
-        // for the rest of the session. Successful icons remain stable until the
-        // desktop-file set changes.
-        if (icon) this._iconCache.set(id, icon);
+        this._pendingStructural = structural;
+        this._timers.addBeforeRedraw(() => {
+            const pending = this._pendingStructural;
+            this._pendingStructural = null;
+            this._onChange?.(pending);
+        });
+    }
+
+    _iconForApp(app) {
+        let icon = this._appIconCache.get(app);
+        if (!icon) {
+            icon = app.get_icon?.() ?? getCachedThemedIcon('application-x-executable');
+            this._appIconCache.set(app, icon);
+        }
         return icon;
     }
 
-    subscribe(callback, config) {
-        const record = {
-            callback,
-            isolateWS: config.isolateWS === true,
-            isolateMonitors: config.isolateMonitors === true && config.multiMonitor !== false,
-            monitorIndex: config.monitorIndex ?? -1,
-        };
-        this._subscribers.add(record);
-        this._syncOptionalSignals();
-
-        let live = true;
-        const unsubscribe = () => {
-            if (!live) return;
-            live = false;
-            this._subscribers.delete(record);
-            this._syncOptionalSignals();
-        };
-        unsubscribe.updateConfig = (nextCfg) => {
-            if (!live || !nextCfg) return;
-            const nextWS = nextCfg.isolateWS === true;
-            const nextMon = nextCfg.isolateMonitors === true && nextCfg.multiMonitor !== false;
-            const nextIdx = nextCfg.monitorIndex ?? -1;
-            if (record.isolateWS !== nextWS || record.isolateMonitors !== nextMon || record.monitorIndex !== nextIdx) {
-                record.isolateWS = nextWS;
-                record.isolateMonitors = nextMon;
-                record.monitorIndex = nextIdx;
-                this._syncOptionalSignals();
-            }
-        };
-        return unsubscribe;
-    }
-
-    _needsWorkspaceSignals() {
-        for (const record of this._subscribers)
-            if (record.isolateWS) return true;
-        return false;
-    }
-
-    _needsMonitorSignals() {
-        for (const record of this._subscribers)
-            if (record.isolateMonitors) return true;
-        return false;
-    }
-
-    _syncOptionalSignals() {
-        const needsWorkspace = this._needsWorkspaceSignals();
-        const needsMonitor = this._needsMonitorSignals();
-        const needsWindows = needsWorkspace || needsMonitor;
-
-        if (!needsWindows) {
-            if (this._optionalActive) {
-                this._optionalSignals.disconnectAll();
-                this._clearWindowSignals();
-            }
-            this._optionalActive = false;
-            this._optionalWorkspace = false;
-            this._optionalMonitor = false;
-            return;
+    _appsButtonIcon(cfg) {
+        const custom = cfg.appsButtonIcon?.trim();
+        if (custom) {
+            if (custom.startsWith('/') || custom.includes('://'))
+                return getCachedFileIcon(custom);
+            return getCachedThemedIcon(custom);
         }
+        return getCachedThemedIcon('view-app-grid-symbolic');
+    }
 
-        // During a structural rebuild old and replacement docks overlap briefly.
-        // If their isolation requirements differ, rebuild the optional signal set
-        // instead of keeping the broader previous subscriptions alive.
-        if (this._optionalActive &&
-            this._optionalWorkspace === needsWorkspace &&
-            this._optionalMonitor === needsMonitor)
-            return;
-
-        if (this._optionalActive) {
-            this._optionalSignals.disconnectAll();
-            this._clearWindowSignals();
+    _locationEntry(key, kind, uri, customName, defaultIconName, cfg) {
+        const resolved = uri.startsWith('http://') || uri.startsWith('https://')
+            ? null
+            : this._locationResolver.peek(uri);
+        let fallbackName = customName || uri;
+        if (!customName && uri.startsWith('file://')) {
+            try { fallbackName = Gio.File.new_for_uri(uri).get_basename() || uri; } catch {}
         }
+        const name = customName || resolved?.name || fallbackName;
+        const gicon = (kind === 'folder' && cfg.useFolderMetadataIcons && resolved?.gicon)
+            ? resolved.gicon
+            : (kind === 'location' && resolved?.gicon)
+                ? resolved.gicon
+                : getCachedThemedIcon(defaultIconName);
+        return { key, kind, uri, name, gicon };
+    }
 
-        this._optionalActive = true;
-        this._optionalWorkspace = needsWorkspace;
-        this._optionalMonitor = needsMonitor;
-
-        this._optionalSignals.connect(global.display, 'window-created', (_display, window) => {
-            this._trackWindow(window);
-            this._emitOptional();
-        });
-        if (needsWorkspace) {
-            this._optionalSignals.connect(global.workspace_manager, 'active-workspace-changed',
-                () => this._emitWorkspace());
+    // Share file monitors between docks and release them when their icons go away.
+    _watchDevices({showMountedDevices, showTrash}) {
+        if (showMountedDevices) {
+            this._mountedDevices ??= new MountedDeviceStore(() => this.scheduleNotify());
+        } else if (this._mountedDevices) {
+            this._mountedDevices.destroy();
+            this._mountedDevices = null;
         }
-        if (needsMonitor) {
-            this._optionalSignals.connect(global.display, 'window-entered-monitor',
-                (_display, monitorIndex) => this._emitMonitor(monitorIndex));
-            this._optionalSignals.connect(global.display, 'window-left-monitor',
-                (_display, monitorIndex) => this._emitMonitor(monitorIndex));
-        }
-
-        for (const actor of global.get_window_actors?.() ?? [])
-            this._trackWindow(actor.meta_window);
-    }
-
-    _trackWindow(window) {
-        if (!window || this._windowSignals.has(window)) return;
-        const ids = [];
-        try {
-            if (this._optionalWorkspace)
-                ids.push(window.connect('workspace-changed', () => this._emitWorkspace()));
-            // Monitor-only isolation still needs an unmanage notification when a
-            // local window disappears while the application remains alive on a
-            // different monitor. It does not need workspace-change listeners.
-            ids.push(window.connect('unmanaging', () => {
-                this._untrackWindow(window);
-                this._emitOptional();
-            }));
-        } catch {
-                        for (const id of ids) {
-                try { window.disconnect(id); } catch {}
-            }
-            return;
-        }
-        this._windowSignals.set(window, ids);
-    }
-
-    _untrackWindow(window) {
-        const ids = this._windowSignals.get(window);
-        if (!ids) return;
-        this._windowSignals.delete(window);
-        for (const id of ids) {
-            try { window.disconnect(id); } catch {}
-        }
-    }
-
-    _clearWindowSignals() {
-        for (const window of [...this._windowSignals.keys()])
-            this._untrackWindow(window);
-        this._windowSignals.clear();
-    }
-
-    _notify(record, context) {
-        try { record.callback(); }
-        catch (error) { logError(error, `AppStateHub ${context}`); }
-    }
-
-    _emitAll() {
-        for (const record of [...this._subscribers])
-            this._notify(record, 'all');
-    }
-
-    _emitWorkspace() {
-        for (const record of [...this._subscribers])
-            if (record.isolateWS) this._notify(record, 'workspace');
-    }
-
-    _emitMonitor(monitorIndex) {
-        for (const record of [...this._subscribers])
-            if (record.isolateMonitors && record.monitorIndex === monitorIndex)
-                this._notify(record, 'monitor');
-    }
-
-    _emitOptional() {
-        for (const record of [...this._subscribers])
-            if (record.isolateWS || record.isolateMonitors)
-                this._notify(record, 'window');
-    }
-
-    destroy() {
-        this._optionalSignals.disconnectAll();
-        if (this._favoriteChangedId) {
-            try { this._favorites?.disconnect(this._favoriteChangedId); } catch {}
-            this._favoriteChangedId = 0;
-        }
-        if (this._installedChangedId) {
-            try { this._appSystem?.disconnect(this._installedChangedId); } catch {}
-            this._installedChangedId = 0;
-        }
-        if (this._appStateChangedId) {
-            try { this._appSystem?.disconnect(this._appStateChangedId); } catch {}
-            this._appStateChangedId = 0;
-        }
-        this._clearWindowSignals();
-        this._subscribers.clear();
-        this._iconCache.clear();
-        this._optionalActive = false;
-        this._optionalWorkspace = false;
-        this._optionalMonitor = false;
-        this._favorites = null;
-        this._appSystem = null;
-    }
-}
-
-function acquireAppState() {
-    return (sharedAppState ??= new AppStateHub());
-}
-
-function releaseAppState(hub) {
-    if (sharedAppState !== hub || !hub.empty) return;
-    hub.destroy();
-    sharedAppState = null;
-}
-
-function acquireLocations(onChanged) {
-    const resolver = (sharedLocations ??= new LocationResolver());
-    sharedLocationUsers++;
-    return {
-        resolver,
-        unsubscribe: resolver.subscribe(onChanged),
-    };
-}
-
-function releaseLocations(resolver, unsubscribe) {
-    unsubscribe?.();
-    if (sharedLocations !== resolver) return;
-    sharedLocationUsers = Math.max(0, sharedLocationUsers - 1);
-    if (sharedLocationUsers !== 0) return;
-    resolver.destroy();
-    sharedLocations = null;
-}
-
-/**
- * Destroy shared AppStateHub and LocationResolver singletons and reset user counts.
- * Invoked during extension disable or lifecycle reset.
- */
-export function clearAppTrackerCache() {
-    if (sharedAppState) {
-        try { sharedAppState.destroy(); }
-        catch {}
-        sharedAppState = null;
-    }
-    if (sharedLocations) {
-        try { sharedLocations.destroy(); }
-        catch {}
-        sharedLocations = null;
-    }
-    sharedLocationUsers = 0;
-}
-
-export class AppTracker {
-    constructor(getConfig, getMountedEntries = () => []) {
-        this._getConfig = getConfig;
-        this._getMountedEntries = getMountedEntries;
-        this._onChanged = null;
-        this._dlGicon = null;
-        this._trashFull = null;
-        this._trashEmpty = null;
-        this._locationIcons = new Map();
-        this._favorites = null;
-        this._appSystem = null;
-        this._stateHub = null;
-        this._stateUnsubscribe = null;
-        this._locationUnsubscribe = null;
-        this._locations = null;
-        this._trashIsFull = false;
-    }
-
-    start(onChanged) {
-        this._onChanged = onChanged;
-        if (this._stateUnsubscribe) return;
-
-        const hub = acquireAppState();
-        const cfg = this._getConfig();
-        this._stateHub = hub;
-        this._favorites = hub.favorites;
-        this._appSystem = hub.appSystem;
-        this._stateUnsubscribe = hub.subscribe(
-            () => this._onChanged?.(),
-            {
-                isolateWS: cfg.isolateWS,
-                isolateMonitors: cfg.isolateMonitors,
-                multiMonitor: cfg.multiMonitor,
-                monitorIndex: cfg.monitorIndex,
+        if (showTrash) {
+            this._trashMonitor ??= new TrashMonitor((_full, becameFull) => {
+                this.scheduleNotify(false);
+                if (becameFull) this._onTrashFull();
             });
-    }
-
-    _needsLocationMetadata(cfg) {
-        if (cfg.showDownloads && cfg.useFolderMetadataIcons) return true;
-        if (cfg.showCustomFolder && cfg.customFolderUri && cfg.useFolderMetadataIcons)
-            return true;
-        if (!cfg.showCustomDockItems) return false;
-        for (const definition of cfg.customDockItems ?? []) {
-            if (definition.type === 'url' || definition.type === 'separator' ||
-                definition.type === 'spacer')
-                continue;
-            if (definition.type !== 'folder' || cfg.useFolderMetadataIcons)
-                return true;
+        } else if (this._trashMonitor) {
+            this._trashMonitor.destroy();
+            this._trashMonitor = null;
         }
-        return false;
     }
 
-    _ensureLocations() {
-        if (this._locations) return;
-        const shared = acquireLocations(() => this._onChanged?.());
-        this._locations = shared.resolver;
-        this._locationUnsubscribe = shared.unsubscribe;
-    }
-
-    _releaseLocations() {
-        if (!this._locations) return;
-        releaseLocations(this._locations, this._locationUnsubscribe);
-        this._locations = null;
-        this._locationUnsubscribe = null;
-    }
-
-    getEntries() {
+    /**
+     * Build the ordered entry array for a given monitor index.
+     */
+    getEntries(monitorIndex) {
         const cfg = this._getConfig();
-        this._stateUnsubscribe?.updateConfig?.(cfg);
-        if (this._needsLocationMetadata(cfg)) this._ensureLocations();
-        else this._releaseLocations();
-
-        const favs = this._favorites ?? AppFavorites.getAppFavorites();
-        const appSystem = this._appSystem ?? Shell.AppSystem.get_default();
-        const iconFor = app => this._stateHub?.iconFor(app) ?? app.get_icon();
-        const favsList = favs.getFavorites();
+        this._watchWorkspace(cfg.isolateWorkspaces);
+        this._watchDevices(cfg);
         const favIds = new Set();
-        for (const app of favsList) favIds.add(app.get_id());
+        const pinnedSection = [];
+        const runningSection = [];
+        const addApp = (app, pinned) => {
+            const id = app.get_id();
+            if (pinned) favIds.add(id);
+            else if (favIds.has(id)) return;
+            const windowCount = appWindowsForConfig(app, cfg, monitorIndex).length;
+            if (!pinned && !windowCount) return;
+            const section = pinned ? pinnedSection : runningSection;
+            section.push({
+                key: `app:${id}`,
+                kind: 'app',
+                app,
+                appId: id,
+                pinned,
+                name: app.get_name(),
+                gicon: this._iconForApp(app),
+                windowCount,
+                running: windowCount > 0 || (!cfg.isolateMonitors && !cfg.isolateWorkspaces &&
+                    app.state === Shell.AppState.RUNNING),
+                badgeCount: cfg.showBadges ? (this._notifications?.getCount(id) ?? 0) : 0,
+            });
+        };
+        for (const app of this._favorites.getFavorites()) addApp(app, true);
+        for (const app of this._appSystem.get_running()) addApp(app, false);
 
-        const running = appSystem.get_running();
-        let activeWorkspace;
-        if (cfg.isolateWS) {
-            try { activeWorkspace = global.workspace_manager.get_active_workspace(); }
-            catch {}
+        if (cfg.showAppsButton) {
+            const pos = clamp(cfg.appsButtonPosition ?? 0, 0, pinnedSection.length);
+            pinnedSection.splice(pos, 0, {
+                key: 'apps',
+                kind: 'apps',
+                name: _('Applications'),
+                gicon: this._appsButtonIcon(cfg),
+            });
         }
 
-        const isolateMonitors = cfg.isolateMonitors === true && cfg.multiMonitor !== false;
-        const runningExtra = [];
-        for (const app of running) {
-            if (favIds.has(app.get_id())) continue;
-            const windows = appWindowsForConfig(app, cfg, activeWorkspace);
-            if ((cfg.isolateWS || isolateMonitors) && !windows.length) continue;
-            runningExtra.push(app);
-        }
-
-        const entries = favsList.map(app => ({
-            key: `app:${app.get_id()}`,
-            kind: 'app',
-            app,
-            gicon: iconFor(app),
-        }));
-
-        if (cfg.showApps) {
-            const appsEntry = { key: 'apps', kind: 'apps', gicon: this._resolveAppsIcon(cfg) };
-            const appsIndex = Math.max(0, Math.min(cfg.appsButtonPosition ?? 0, entries.length));
-            entries.splice(appsIndex, 0, appsEntry);
-        }
-
-        if (runningExtra.length && favsList.length)
-            entries.push({ key: 'sep:running', kind: 'separator' });
-
-        for (const app of runningExtra)
-            entries.push({ key: `app:${app.get_id()}`, kind: 'app', app, gicon: iconFor(app) });
-
-        const systemEntries = [];
+        // System / folders / custom items / mounts / Trash
+        const systemSection = [];
         if (cfg.showDownloads) {
-            const fallback = { name: _('Downloads'), gicon: this._downloadsGicon() };
-            const resolved = cfg.useFolderMetadataIcons
-                ? (this._locations?.resolve(downloadsDir().get_uri(), fallback.name, fallback.gicon) ?? fallback)
-                : fallback;
-            systemEntries.push({ key: 'downloads', kind: 'downloads', gicon: resolved.gicon });
+            const dlUri = downloadsUri();
+            const resolved = cfg.useFolderMetadataIcons ? this._locationResolver.peek(dlUri) : null;
+            systemSection.push({
+                key: 'downloads',
+                kind: 'downloads',
+                uri: dlUri,
+                name: _('Downloads'),
+                gicon: resolved?.gicon ?? getCachedThemedIcon('folder-download'),
+                stackIcon: !cfg.useFolderMetadataIcons,
+            });
         }
 
         if (cfg.showCustomFolder && cfg.customFolderUri) {
-            try {
-                const folder = Gio.File.new_for_uri(cfg.customFolderUri);
-                const fallbackName = folder.get_basename() || _('Folder');
-                const fallbackIcon = this._iconForLocation('folder');
-                const fallback = { name: fallbackName, gicon: fallbackIcon };
-                const resolved = cfg.useFolderMetadataIcons
-                    ? (this._locations?.resolve(cfg.customFolderUri, fallbackName, fallbackIcon) ?? fallback)
-                    : fallback;
-                systemEntries.push({
-                    key: `folder:${cfg.customFolderUri}`,
-                    kind: 'folder',
-                    name: resolved.name,
-                    uri: cfg.customFolderUri,
-                    gicon: resolved.gicon,
-                });
-            } catch {}
+            const entry = this._locationEntry(
+                `folder:${cfg.customFolderUri}`,
+                'folder',
+                cfg.customFolderUri,
+                '',
+                'folder',
+                cfg
+            );
+            entry.stackIcon = !cfg.useFolderMetadataIcons;
+            systemSection.push(entry);
         }
 
-        if (cfg.showCustomDockItems) {
-            for (const definition of cfg.customDockItems ?? []) {
-                if (definition.type === 'separator' || definition.type === 'spacer') {
-                    systemEntries.push({
-                        key: `custom:${definition.id}`,
-                        kind: definition.type,
-                    });
-                    continue;
+        if (cfg.showCustomDockItems && cfg.customDockItems.length > 0) {
+            for (const item of cfg.customDockItems) {
+                if (item.type === 'separator') {
+                    systemSection.push({ key: `custom:sep:${item.id}`, kind: 'separator' });
+                } else if (item.type === 'spacer') {
+                    systemSection.push({ key: `custom:spc:${item.id}`, kind: 'spacer' });
+                } else if (item.type === 'folder') {
+                    const entry = this._locationEntry(
+                        `custom:${item.id}`, 'folder', item.uri, item.name, 'folder', cfg
+                    );
+                    entry.stackIcon = !cfg.useFolderMetadataIcons;
+                    systemSection.push(entry);
+                } else {
+                    const iconName = item.type === 'url' ? 'web-browser' : 'text-x-generic';
+                    systemSection.push(this._locationEntry(
+                        `custom:${item.id}`, 'location', item.uri, item.name, iconName, cfg
+                    ));
                 }
-
-                const fallbackName = definition.name || this._locationBasename(definition.uri);
-                const fallbackIcon = this._iconForLocation(definition.type);
-                const fallback = { name: fallbackName, gicon: fallbackIcon };
-                const resolveMetadata = definition.type !== 'url' &&
-                    (definition.type !== 'folder' || cfg.useFolderMetadataIcons);
-                const resolved = !resolveMetadata
-                    ? fallback
-                    : (this._locations?.resolve(definition.uri, fallbackName, fallbackIcon) ?? fallback);
-
-                systemEntries.push({
-                    key: `custom:${definition.id}`,
-                    kind: definition.type === 'folder' ? 'folder' : 'location',
-                    locationType: definition.type,
-                    name: definition.name || resolved.name,
-                    uri: definition.uri,
-                    gicon: resolved.gicon,
-                });
             }
         }
 
-        if (cfg.showMountedDevices)
-            systemEntries.push(...(this._getMountedEntries?.() ?? []));
-        if (cfg.showTrash)
-            systemEntries.push({ key: 'trash', kind: 'trash', gicon: this.trashGicon(this._trashIsFull) });
-        if (systemEntries.length && entries.length)
+        if (cfg.showMountedDevices && this._mountedDevices)
+            systemSection.push(...this._mountedDevices.getEntries(cfg));
+
+        if (cfg.showTrash) {
+            const full = Boolean(this._trashMonitor?.isFull);
+            systemSection.push({
+                key: 'trash',
+                kind: 'trash',
+                uri: 'trash:///',
+                name: _('Trash'),
+                gicon: getCachedThemedIcon(full ? 'user-trash-full' : 'user-trash'),
+                trashFull: full,
+            });
+        }
+
+        const entries = pinnedSection;
+        if (pinnedSection.length > 0 && runningSection.length > 0)
+            entries.push({ key: 'sep:running', kind: 'separator' });
+        entries.push(...runningSection);
+        if (entries.length > 0 && systemSection.length > 0)
             entries.push({ key: 'sep:system', kind: 'separator' });
-        entries.push(...systemEntries);
+        entries.push(...systemSection);
         return entries;
     }
 
-    _downloadsGicon() {
-        return (this._dlGicon ??= Gio.ThemedIcon.new('folder-download'));
-    }
-
-    _iconForLocation(type) {
-        if (this._locationIcons.has(type)) return this._locationIcons.get(type);
-        const name = type === 'folder' ? 'folder'
-            : (type === 'url' ? 'web-browser-symbolic' : 'text-x-generic');
-        const icon = Gio.ThemedIcon.new(name);
-        this._locationIcons.set(type, icon);
-        return icon;
-    }
-
-    _locationBasename(uri) {
-        try { return Gio.File.new_for_uri(uri).get_basename() || _('Location'); }
-        catch { return _('Location'); }
-    }
-
-    trashGicon(full) {
-        this._trashFull ??= Gio.ThemedIcon.new('user-trash-full');
-        this._trashEmpty ??= Gio.ThemedIcon.new('user-trash');
-        return full ? this._trashFull : this._trashEmpty;
-    }
-
-    setTrashFull(full) {
-        this._trashIsFull = full;
-    }
-
-    _resolveAppsIcon(cfg) {
-        const raw = (cfg.appsIcon ?? '').trim();
-        if (raw === this._appsIconKey && this._appsGicon) return this._appsGicon;
-        this._appsIconKey = raw;
-        if (!raw) this._appsGicon = Gio.ThemedIcon.new('view-app-grid-symbolic');
-        else if (raw.includes('/')) this._appsGicon = Gio.FileIcon.new(Gio.File.new_for_path(raw));
-        else this._appsGicon = Gio.ThemedIcon.new(raw);
-        return this._appsGicon;
-    }
-
     destroy() {
-        if (this._stateUnsubscribe) {
-            this._stateUnsubscribe();
-            this._stateUnsubscribe = null;
-        }
-        if (this._stateHub) {
-            releaseAppState(this._stateHub);
-            this._stateHub = null;
-        }
-
-        this._releaseLocations();
-
-        this._onChanged = null;
-        this._dlGicon = null;
-        this._locationIcons.clear();
-        this._trashFull = null;
-        this._trashEmpty = null;
-        this._appsGicon = null;
-        this._appsIconKey = null;
-        this._favorites = null;
-        this._appSystem = null;
+        this._timers.removeAll();
+        this._signals.disconnectAll();
+        this._workspace = null;
+        this._locationResolver.destroy();
+        this._appIconCache = null;
+        this._onChange = null;
         this._getConfig = null;
-        this._getMountedEntries = null;
+        this._watchDevices({});
+        this._onTrashFull = null;
+        this._notifications = null;
     }
 }

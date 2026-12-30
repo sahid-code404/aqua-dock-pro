@@ -4,44 +4,44 @@
           path="/org/gnome/shell/extensions/aqua-dock-pro/">
 
     <key name="settings-version" type="i">
-      <default>1</default>
+      <default>2</default>
       <range min="1" max="2147483647"/>
       <summary>Internal settings data version used for safe migrations</summary>
     </key>
 
-    <!-- Appearance -->
+    <!-- Placement & Geometry -->
     <key name="icon-size" type="i">
-      <default>60</default>
+      <default>58</default>
       <range min="26" max="128"/>
       <summary>Resting icon size in pixels</summary>
     </key>
 
     <key name="icon-spacing" type="i">
-      <default>10</default>
+      <default>4</default>
       <range min="0" max="48"/>
       <summary>Resting gap between neighbouring dock icons in pixels</summary>
     </key>
 
     <key name="magnification" type="d">
-      <default>2.0</default>
+      <default>1.85</default>
       <range min="1.0" max="3.5"/>
       <summary>Peak magnification factor under the cursor</summary>
     </key>
 
     <key name="zoom-range" type="i">
-      <default>150</default>
+      <default>155</default>
       <range min="40" max="500"/>
-      <summary>Gaussian magnification spread radius in pixels</summary>
+      <summary>Magnification spread radius in pixels</summary>
     </key>
 
     <key name="magnification-curve" type="d">
       <default>2.0</default>
       <range min="0.5" max="5.0"/>
-      <summary>Magnification curve shape; higher values make the peak sharper</summary>
+      <summary>Magnification curve exponent; higher values make the peak sharper</summary>
     </key>
 
     <key name="edge-margin" type="i">
-      <default>4</default>
+      <default>2</default>
       <range min="0" max="14"/>
       <summary>Floating gap between dock and screen edge in pixels</summary>
     </key>
@@ -53,7 +53,7 @@
         <choice value='left'/>
         <choice value='right'/>
       </choices>
-      <summary>Dock screen position: bottom, left or right (all floating)</summary>
+      <summary>Dock screen edge: bottom, left or right</summary>
     </key>
 
     <key name="multi-monitor" type="b">
@@ -76,26 +76,26 @@
       <summary>Alignment of the dock along its screen edge</summary>
     </key>
 
-    <!-- Background -->
+    <!-- Pill & Liquid Glass -->
     <key name="background-opacity" type="d">
-      <default>0.25</default>
-      <range min="0.1" max="1.0"/>
-      <summary>Dock background opacity</summary>
+      <default>0.10</default>
+      <range min="0.0" max="1.0"/>
+      <summary>Dock pill background opacity (0.0 = fully transparent, 1.0 = solid)</summary>
     </key>
 
     <key name="pill-color" type="s">
-      <default>'rgb(192,191,188)'</default>
+      <default>'rgb(38,38,44)'</default>
       <summary>Dock pill background colour (CSS color string)</summary>
     </key>
 
     <key name="dock-radius" type="i">
-      <default>30</default>
+      <default>22</default>
       <range min="0" max="40"/>
       <summary>Dock corner radius in pixels</summary>
     </key>
 
     <key name="pill-thickness" type="i">
-      <default>88</default>
+      <default>82</default>
       <range min="36" max="120"/>
       <summary>Dock pill thickness in pixels</summary>
     </key>
@@ -106,22 +106,33 @@
     </key>
 
     <key name="dock-scale" type="d">
-      <default>1.0</default>
+      <default>1.15</default>
       <range min="0.5" max="2.0"/>
-      <summary>Overall dock scale multiplier (scales icons, padding and pill together)</summary>
+      <summary>Overall dock scale multiplier</summary>
     </key>
 
     <key name="auto-shrink-to-fit" type="b">
       <default>true</default>
-      <summary>Automatically shrink the dock when its configured size would not fit the monitor</summary>
+      <summary>Automatically shrink the dock when it would exceed the monitor</summary>
     </key>
 
     <key name="blur-effect" type="b">
       <default>true</default>
-      <summary>Blur the background under the dock pill</summary>
+      <summary>Opt dock surfaces into Blur My Shell Liquid Glass / blur</summary>
     </key>
 
-    <!-- Behavior -->
+    <key name="border-color" type="s">
+      <default>'rgba(255,255,255,0.18)'</default>
+      <summary>Dock pill border color (CSS color string)</summary>
+    </key>
+
+    <key name="border-width" type="i">
+      <default>1</default>
+      <range min="0" max="6"/>
+      <summary>Dock pill border width in pixels; 0 disables border</summary>
+    </key>
+
+    <!-- Behavior & Autohide -->
     <key name="auto-hide-mode" type="s">
       <default>'dodge'</default>
       <choices>
@@ -129,35 +140,40 @@
         <choice value='dodge'/>
         <choice value='always'/>
       </choices>
-      <summary>Auto-hide mode: never, intellihide (hide only when covered), or always hide</summary>
+      <summary>Auto-hide mode: never, intellihide (dodge), or always</summary>
     </key>
 
     <key name="hide-delay" type="i">
-      <default>300</default>
+      <default>250</default>
       <range min="0" max="2000"/>
       <summary>Milliseconds before auto-hide triggers</summary>
     </key>
 
     <key name="reveal-pressure" type="i">
-      <default>200</default>
+      <default>150</default>
       <range min="0" max="1000"/>
-      <summary>Reveal pressure threshold in milliseconds; 0 = immediate</summary>
+      <summary>Reveal delay in milliseconds; 0 = immediate</summary>
     </key>
 
     <key name="show-autohide-handle" type="b">
-      <default>true</default>
-      <summary>Leave the dock pill's screen-facing border visible while hidden</summary>
+      <default>false</default>
+      <summary>Show a subtle edge indicator while the dock is auto-hidden</summary>
+    </key>
+
+    <key name="reveal-in-fullscreen" type="b">
+      <default>false</default>
+      <summary>Allow revealing the dock from the screen edge while a fullscreen app or video is active</summary>
     </key>
 
     <key name="pressure-sense" type="b">
       <default>false</default>
-      <summary>Enable pressure-sense dwell reveal; pointer must linger at the screen edge before the dock appears</summary>
+      <summary>Require pointer edge pressure before revealing the auto-hidden dock</summary>
     </key>
 
     <key name="pressure-sense-sensitivity" type="d">
       <default>0.5</default>
       <range min="0.0" max="1.0"/>
-      <summary>Pressure-sense sensitivity; higher values require fewer dwell frames to reveal</summary>
+      <summary>Edge pressure sensitivity; higher values reveal with less push</summary>
     </key>
 
     <key name="click-to-minimize" type="b">
@@ -204,7 +220,7 @@
 
     <key name="lock-layout" type="b">
       <default>false</default>
-      <summary>Prevent pinned apps and the Applications button from being moved, added, or removed through the dock</summary>
+      <summary>Prevent pinned apps and the Applications button from being rearranged</summary>
     </key>
 
     <key name="isolate-workspaces" type="b">
@@ -220,13 +236,13 @@
     <!-- Dock Sections -->
     <key name="show-apps-button" type="b">
       <default>true</default>
-      <summary>Show Applications grid button</summary>
+      <summary>Show Applications launcher button</summary>
     </key>
 
     <key name="apps-button-position" type="i">
-      <default>1</default>
+      <default>0</default>
       <range min="0" max="1000"/>
-      <summary>Position of the Applications button within the dock application section</summary>
+      <summary>Position of the Applications button within the dock app section</summary>
     </key>
 
     <key name="apps-button-icon" type="s">
@@ -234,14 +250,95 @@
       <summary>Custom icon for Applications button: theme name or absolute path</summary>
     </key>
 
+    <key name="apps-button-action" type="s">
+      <default>'launcher'</default>
+      <choices>
+        <choice value='launcher'/>
+        <choice value='overview'/>
+      </choices>
+      <summary>Action when clicking the Applications dock icon: AquaDockPro launcher or GNOME Overview</summary>
+    </key>
+
+    <key name="launcher-width" type="i">
+      <default>828</default>
+      <range min="480" max="1920"/>
+      <summary>Application Launchpad width in pixels (grid columns adjust automatically)</summary>
+    </key>
+
+    <key name="launcher-height" type="i">
+      <default>566</default>
+      <range min="360" max="1200"/>
+      <summary>Application Launchpad height in pixels (grid rows adjust automatically)</summary>
+    </key>
+
+    <key name="launcher-icon-size" type="i">
+      <default>90</default>
+      <range min="40" max="160"/>
+      <summary>Dedicated app icon size inside the Application Launchpad (independent of dock icon size)</summary>
+    </key>
+
+    <key name="launcher-show-suggestions" type="b">
+      <default>true</default>
+      <summary>Show the Suggestions section at the top of the Application Launchpad</summary>
+    </key>
+
+    <key name="launcher-blur-effect" type="b">
+      <default>true</default>
+      <summary>Enable Blur My Shell Liquid Glass for the Application Launchpad</summary>
+    </key>
+
+    <key name="launcher-bg-color" type="s">
+      <default>'rgb(38,38,44)'</default>
+      <summary>Application Launchpad background colour (CSS color string)</summary>
+    </key>
+
+    <key name="launcher-bg-opacity" type="d">
+      <default>0.12</default>
+      <range min="0.0" max="1.0"/>
+      <summary>Application Launchpad background opacity (0.0 = transparent, 1.0 = solid)</summary>
+    </key>
+
+    <key name="launcher-text-color" type="s">
+      <default>'rgba(244,244,248,0.96)'</default>
+      <summary>Application Launchpad text colour (CSS color string)</summary>
+    </key>
+
+    <key name="launcher-border-color" type="s">
+      <default>'rgba(255,255,255,0.18)'</default>
+      <summary>Application Launchpad border colour (CSS color string)</summary>
+    </key>
+
+    <key name="launcher-border-width" type="i">
+      <default>1</default>
+      <range min="0" max="6"/>
+      <summary>Application Launchpad border width in pixels; 0 disables border</summary>
+    </key>
+
+    <key name="launcher-radius" type="i">
+      <default>28</default>
+      <range min="0" max="40"/>
+      <summary>Application Launchpad corner radius in pixels</summary>
+    </key>
+
+    <key name="launcher-pill-color" type="s">
+      <default>'rgb(255,255,255)'</default>
+      <summary>Application Launchpad category pill background colour (CSS color string)</summary>
+    </key>
+
+    <key name="launcher-pill-opacity" type="d">
+      <default>0.14</default>
+      <range min="0.0" max="1.0"/>
+      <summary>Application Launchpad category pill background opacity (0.0 = transparent, 1.0 = solid)</summary>
+    </key>
+
     <key name="show-trash" type="b">
       <default>true</default>
-      <summary>Show trash icon with dynamic full/empty state</summary>
+      <summary>Show Trash icon with live full/empty state</summary>
     </key>
 
     <key name="show-downloads" type="b">
       <default>true</default>
-      <summary>Show Downloads folder stack with bounce on new file</summary>
+      <summary>Show macOS-style Downloads folder stack</summary>
     </key>
 
     <key name="show-custom-folder" type="b">
@@ -256,7 +353,7 @@
 
     <key name="use-folder-metadata-icons" type="b">
       <default>false</default>
-      <summary>Use each folder's standard or custom metadata icon when available</summary>
+      <summary>Display plain folder artwork instead of a macOS layered file stack icon</summary>
     </key>
 
     <key name="show-custom-dock-items" type="b">
@@ -309,14 +406,14 @@
     </key>
 
     <key name="indicator-size" type="i">
-      <default>5</default>
+      <default>4</default>
       <range min="3" max="14"/>
       <summary>Running indicator dot size in pixels</summary>
     </key>
 
     <key name="indicator-color" type="s">
       <default>'#ffffff'</default>
-      <summary>Running indicator color (CSS hex)</summary>
+      <summary>Running indicator color (CSS color)</summary>
     </key>
 
     <key name="show-window-count" type="b">
@@ -324,45 +421,50 @@
       <summary>Show multiple dots for multiple windows</summary>
     </key>
 
-    <!-- Animation -->
+    <!-- Motion & Physics -->
     <key name="animation-smoothness" type="i">
-      <default>50</default>
+      <default>45</default>
       <range min="5" max="300"/>
-      <summary>Magnification follow time-constant in ms; lower = snappier</summary>
+      <summary>Magnification response time constant in ms; lower = snappier</summary>
     </key>
 
     <key name="spring-tension" type="d">
-      <default>1.0</default>
+      <default>0.85</default>
       <range min="0.1" max="1.0"/>
-      <summary>Spring tension for physics animations</summary>
+      <summary>Analytical spring stiffness scale</summary>
     </key>
 
     <key name="spring-damping" type="d">
-      <default>0.50</default>
+      <default>0.82</default>
       <range min="0.2" max="1.0"/>
-      <summary>Spring damping (1.0 = critically damped, no overshoot)</summary>
+      <summary>Analytical spring damping ratio (1.0 = critically damped)</summary>
     </key>
 
     <key name="bounce-height" type="i">
-      <default>70</default>
+      <default>26</default>
       <range min="0" max="80"/>
-      <summary>Launch bounce height in pixels; 0 disables bounce</summary>
+      <summary>Launch and attention bounce height in pixels; 0 disables bounce</summary>
     </key>
 
     <key name="bounce-decay" type="d">
       <default>0.50</default>
       <range min="0.30" max="0.95"/>
-      <summary>Bounce height decay per hop (each bounce is this fraction of the previous); higher = more, gentler bounces</summary>
+      <summary>Bounce height decay factor per hop</summary>
     </key>
 
     <key name="enable-genie-effect" type="b">
       <default>true</default>
-      <summary>Enable genie (magic lamp) minimize/restore effect</summary>
+      <summary>Update window minimize target geometry for Genie / Magic Lamp animations</summary>
     </key>
 
+    <key name="genie-duration" type="i">
+      <default>240</default>
+      <range min="50" max="1000"/>
+      <summary>Reference genie animation duration in milliseconds</summary>
+    </key>
 
     <key name="hover-lift" type="i">
-      <default>15</default>
+      <default>0</default>
       <range min="0" max="24"/>
       <summary>Icon lift in pixels on hover; 0 disables lift</summary>
     </key>
@@ -370,33 +472,39 @@
     <!-- Tooltip -->
     <key name="show-tooltip" type="b">
       <default>true</default>
-      <summary>Show app name tooltip on hover</summary>
+      <summary>Show macOS NameTag tooltip on hover</summary>
     </key>
 
     <key name="tooltip-delay" type="i">
-      <default>25</default>
+      <default>0</default>
       <range min="0" max="2000"/>
       <summary>Tooltip show delay in milliseconds</summary>
     </key>
 
     <key name="tooltip-radius" type="i">
-      <default>15</default>
+      <default>13</default>
       <range min="0" max="30"/>
-      <summary>Tooltip pill corner radius in pixels</summary>
+      <summary>Tooltip capsule corner radius in pixels</summary>
     </key>
 
     <key name="tooltip-bg-color" type="s">
-      <default>'rgba(46,46,54,0.376667)'</default>
-      <summary>Tooltip pill background colour and opacity (CSS color string)</summary>
+      <default>'rgb(38,38,46)'</default>
+      <summary>Tooltip background colour (CSS color string)</summary>
+    </key>
+
+    <key name="tooltip-bg-opacity" type="d">
+      <default>0.30</default>
+      <range min="0.0" max="1.0"/>
+      <summary>Tooltip background opacity (0.0 = transparent, 1.0 = solid)</summary>
     </key>
 
     <key name="tooltip-text-color" type="s">
       <default>'rgb(255,255,255)'</default>
-      <summary>Tooltip app-name text colour (CSS color string)</summary>
+      <summary>Tooltip text colour (CSS color string)</summary>
     </key>
 
     <key name="tooltip-border-color" type="s">
-      <default>'rgba(255,255,255,0.16)'</default>
+      <default>'rgba(255,255,255,0.18)'</default>
       <summary>Tooltip border colour (CSS color string)</summary>
     </key>
 
@@ -408,12 +516,12 @@
 
     <key name="tooltip-use-menu-theme" type="b">
       <default>true</default>
-      <summary>Match context menu colour theme and styling pipeline for tooltips</summary>
+      <summary>Match context menu colour theme and blur setting for tooltips</summary>
     </key>
 
     <key name="tooltip-blur-effect" type="b">
       <default>true</default>
-      <summary>Enable Blur My Shell background blur for tooltips</summary>
+      <summary>Enable Blur My Shell Liquid Glass for tooltips</summary>
     </key>
 
     <!-- Context Menu -->
@@ -423,23 +531,29 @@
     </key>
 
     <key name="menu-radius" type="i">
-      <default>20</default>
+      <default>12</default>
       <range min="0" max="30"/>
       <summary>Context menu corner radius in pixels</summary>
     </key>
 
     <key name="menu-bg-color" type="s">
-      <default>'rgba(46,46,54,0.376667)'</default>
-      <summary>Context menu background colour and opacity (CSS color string)</summary>
+      <default>'rgb(38,38,46)'</default>
+      <summary>Context menu background colour (CSS color string)</summary>
+    </key>
+
+    <key name="menu-bg-opacity" type="d">
+      <default>0.30</default>
+      <range min="0.0" max="1.0"/>
+      <summary>Context menu background opacity (0.0 = transparent, 1.0 = solid)</summary>
     </key>
 
     <key name="menu-text-color" type="s">
-      <default>'rgba(235,235,240,0.90)'</default>
+      <default>'rgba(242,242,247,0.95)'</default>
       <summary>Context menu item text colour (CSS color string)</summary>
     </key>
 
     <key name="menu-border-color" type="s">
-      <default>'rgba(255,255,255,0.16)'</default>
+      <default>'rgba(255,255,255,0.18)'</default>
       <summary>Context menu border colour (CSS color string)</summary>
     </key>
 
@@ -451,7 +565,7 @@
 
     <key name="menu-blur-effect" type="b">
       <default>true</default>
-      <summary>Enable Blur My Shell background blur for context menus</summary>
+      <summary>Enable Blur My Shell Liquid Glass for context menus</summary>
     </key>
 
     <!-- Window Previews -->
@@ -461,7 +575,7 @@
     </key>
 
     <key name="preview-delay" type="i">
-      <default>600</default>
+      <default>500</default>
       <range min="100" max="3000"/>
       <summary>Window preview show delay in milliseconds</summary>
     </key>
@@ -478,7 +592,7 @@
         <choice value='hidden'/>
         <choice value='all'/>
       </choices>
-      <summary>Whether previews show hidden windows only or every application window</summary>
+      <summary>Whether previews show hidden/minimized windows only or every window</summary>
     </key>
 
     <key name="preview-close-buttons" type="b">
@@ -511,6 +625,44 @@
       <summary>Enable a preview context menu for workspace, monitor, activation, and close actions</summary>
     </key>
 
+    <key name="preview-blur-effect" type="b">
+      <default>true</default>
+      <summary>Enable Blur My Shell Liquid Glass for live window previews</summary>
+    </key>
+
+    <key name="preview-bg-color" type="s">
+      <default>'rgb(30,30,38)'</default>
+      <summary>Window preview panel background colour (CSS color string)</summary>
+    </key>
+
+    <key name="preview-bg-opacity" type="d">
+      <default>0.22</default>
+      <range min="0.0" max="1.0"/>
+      <summary>Window preview panel background opacity (0.0 = transparent, 1.0 = solid)</summary>
+    </key>
+
+    <key name="preview-text-color" type="s">
+      <default>'rgba(244,244,248,0.96)'</default>
+      <summary>Window preview title text colour (CSS color string)</summary>
+    </key>
+
+    <key name="preview-border-color" type="s">
+      <default>'rgba(255,255,255,0.18)'</default>
+      <summary>Window preview panel border colour (CSS color string)</summary>
+    </key>
+
+    <key name="preview-border-width" type="i">
+      <default>1</default>
+      <range min="0" max="6"/>
+      <summary>Window preview panel border width in pixels; 0 disables border</summary>
+    </key>
+
+    <key name="preview-radius" type="i">
+      <default>16</default>
+      <range min="0" max="30"/>
+      <summary>Window preview panel corner radius in pixels</summary>
+    </key>
+
     <!-- Badges -->
     <key name="show-badges" type="b">
       <default>true</default>
@@ -518,7 +670,7 @@
     </key>
 
     <key name="badge-color" type="s">
-      <default>'rgba(224,48,48,1.0)'</default>
+      <default>'rgba(255,59,48,1.0)'</default>
       <summary>Notification badge background colour (CSS color string)</summary>
     </key>
 
@@ -527,21 +679,22 @@
       <summary>Notification badge text colour (CSS color string)</summary>
     </key>
 
-    <!-- Downloads stack -->
+    <!-- Downloads & Folder Stacks -->
     <key name="downloads-view" type="s">
       <default>'fan'</default>
       <choices>
+        <choice value='auto'/>
         <choice value='fan'/>
         <choice value='grid'/>
         <choice value='list'/>
       </choices>
-      <summary>Default Downloads stack opening view</summary>
+      <summary>Default folder stack view: auto (fan when few items, grid when many), fan, grid, or list</summary>
     </key>
 
     <key name="downloads-max-files" type="i">
-      <default>11</default>
+      <default>10</default>
       <range min="3" max="11"/>
-      <summary>Maximum number of files shown in the Downloads stack (all views)</summary>
+      <summary>Maximum number of files shown in the Fan stack (Grid/List support scrolling)</summary>
     </key>
 
     <key name="downloads-sort" type="s">
@@ -555,39 +708,51 @@
     </key>
 
     <key name="downloads-pill-color" type="s">
-      <default>'rgba(46,46,54,0.376667)'</default>
-      <summary>Downloads panel background colour (CSS color string)</summary>
+      <default>'rgb(38,38,46)'</default>
+      <summary>Downloads popover background colour (CSS color string)</summary>
+    </key>
+
+    <key name="downloads-bg-opacity" type="d">
+      <default>0.22</default>
+      <range min="0.0" max="1.0"/>
+      <summary>Downloads popover background opacity (0.0 = transparent, 1.0 = solid)</summary>
     </key>
 
     <key name="downloads-border-radius" type="i">
-      <default>25</default>
+      <default>22</default>
       <range min="0" max="40"/>
-      <summary>Downloads panel corner radius in pixels</summary>
+      <summary>Downloads popover corner radius in pixels</summary>
     </key>
 
     <key name="downloads-border-color" type="s">
-      <default>'rgba(255,255,255,0.16)'</default>
-      <summary>Downloads panel border colour (CSS color string)</summary>
+      <default>'rgba(255,255,255,0.18)'</default>
+      <summary>Downloads popover border colour (CSS color string)</summary>
     </key>
 
     <key name="downloads-border-width" type="i">
       <default>1</default>
       <range min="0" max="6"/>
-      <summary>Downloads panel border width in pixels; 0 disables</summary>
+      <summary>Downloads popover border width in pixels; 0 disables</summary>
     </key>
 
     <key name="downloads-blur-effect" type="b">
-      <default>false</default>
-      <summary>Enable Blur My Shell background blur for stack views</summary>
+      <default>true</default>
+      <summary>Enable Blur My Shell Liquid Glass for folder stack views</summary>
     </key>
 
     <key name="downloads-item-color" type="s">
-      <default>'rgba(46,46,54,0.376667)'</default>
-      <summary>Downloads file card background colour (CSS color string)</summary>
+      <default>'rgb(38,38,46)'</default>
+      <summary>Downloads fan pill / item card background colour (CSS color string)</summary>
+    </key>
+
+    <key name="downloads-item-opacity" type="d">
+      <default>0.22</default>
+      <range min="0.0" max="1.0"/>
+      <summary>Downloads fan pill background opacity (0.0 = transparent, 1.0 = solid)</summary>
     </key>
 
     <key name="downloads-item-radius" type="i">
-      <default>20</default>
+      <default>14</default>
       <range min="0" max="28"/>
       <summary>Downloads file card corner radius in pixels</summary>
     </key>
@@ -613,26 +778,15 @@
       <summary>Downloads file card text colour</summary>
     </key>
 
-    <key name="border-color" type="s">
-      <default>'rgba(255,255,255,0.16)'</default>
-      <summary>Dock and all pills border color (CSS color string)</summary>
-    </key>
-
-    <key name="border-width" type="i">
-      <default>1</default>
-      <range min="0" max="6"/>
-      <summary>Dock and all pills border width in pixels; 0 disables border</summary>
-    </key>
-
     <!-- Accessibility -->
     <key name="reduce-motion" type="b">
       <default>false</default>
-      <summary>Disable dock animations in addition to respecting the system animation setting</summary>
+      <summary>Disable dock animations in addition to respecting system settings</summary>
     </key>
 
     <key name="high-contrast" type="b">
       <default>false</default>
-      <summary>Use stronger contrast and outlines throughout the dock UI</summary>
+      <summary>Use stronger contrast and crisp outlines throughout the dock UI</summary>
     </key>
 
     <key name="interface-text-scale" type="d">
@@ -644,13 +798,6 @@
     <key name="announce-item-status" type="b">
       <default>true</default>
       <summary>Include running-window and notification status in accessible dock item names</summary>
-    </key>
-
-    <!-- Misc -->
-    <key name="genie-duration" type="i">
-      <default>120</default>
-      <range min="50" max="1000"/>
-      <summary>Genie (magic lamp) effect duration in milliseconds</summary>
     </key>
 
   </schema>

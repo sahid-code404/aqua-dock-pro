@@ -1,146 +1,171 @@
-// AquaDockPro GNOME Shell compatibility boundary.
+// GNOME Shell 50 & 51 ABI compatibility boundary.
+// All version-specific Shell API differences live exclusively in this file.
 
-import * as Config from 'resource:///org/gnome/shell/misc/config.js';
+import Clutter from 'gi://Clutter';
 import * as BoxPointer from 'resource:///org/gnome/shell/ui/boxpointer.js';
+import * as Config from 'resource:///org/gnome/shell/misc/config.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import { warnOnce } from '../core/utils.js';
+import { hasFullscreenWindowOnMonitor } from '../math/layout.js';
 
 const SHELL_MAJOR = Number.parseInt(Config.PACKAGE_VERSION, 10) || 0;
 
-// GNOME Shell 51 changed PopupMenu.open()/close() from a PopupAnimation enum
-// argument to an options object. Keep that ABI difference confined here so the
-// same extension package remains correct on both GNOME Shell 50 and 51+.
 /**
- * Opens a popup menu with forward-compatible animation arguments across GNOME Shell 50 and 51+.
- * Adapts between BoxPointer.PopupAnimation enum (Shell 50) and options object (Shell 51+).
- *
- * @param {PopupMenu.PopupMenu} menu - The popup menu to open.
- * @param {boolean} [animate=true] - Whether to animate the menu presentation.
- * @returns {void}
+ * Open a PopupMenu across GNOME Shell 50 (BoxPointer.PopupAnimation enum) and
+ * GNOME Shell 51+ ({ animate } options object).
  */
 export function openPopupMenu(menu, animate = true) {
-    if (typeof menu?.open !== 'function') return;
+    if (!menu) return;
     if (SHELL_MAJOR >= 51) {
         menu.open({ animate: animate !== false });
-        return;
-    }
-    menu.open(animate === false
-        ? BoxPointer.PopupAnimation.NONE
-        : BoxPointer.PopupAnimation.FULL);
-}
-
-/**
- * Safely accesses the GNOME Shell overview dash actor.
- *
- * @returns {Clutter.Actor|null} The overview dash actor or null if unavailable.
- */
-export function overviewDash() {
-    const dash = Main.overview?.dash ?? null;
-    if (!dash)
-        warnOnce('overview-dash', 'The overview dash API is unavailable; the stock dash will remain visible.');
-    return dash;
-}
-
-/**
- * Safely accesses the GNOME Shell message tray singleton.
- *
- * @returns {Main.messageTray|null} The message tray singleton or null.
- */
-export function messageTray() {
-    const tray = Main.messageTray ?? null;
-    if (!tray)
-        warnOnce('message-tray', 'Notification badges are unavailable on this Shell version.');
-    return tray;
-}
-
-// Returns null when Shell cannot provide a trustworthy source snapshot. Callers
-// that maintain cached state can then preserve the last known-good data instead
-// of treating a transient enumeration failure as an empty notification tray.
-/**
- * Takes a snapshot array of current notification sources from the message tray.
- * Returns null on transient failure so callers can retain last known-good state.
- *
- * @returns {Array<object>|null} Array of notification sources, or null if enumeration fails.
- */
-export function messageTraySourcesSnapshot() {
-    const tray = messageTray();
-    if (!tray) return null;
-    try {
-        if (typeof tray.getSources !== 'function') {
-            warnOnce('message-tray-sources', 'Notification source enumeration is unavailable; badge polling will use the last valid snapshot.');
-            return null;
-        }
-        return tray.getSources() ?? [];
-    } catch {
-                warnOnce('message-tray-sources', 'Notification source enumeration failed; badge polling will use the last valid snapshot.');
-        return null;
+    } else {
+        menu.open(animate === false
+            ? BoxPointer.PopupAnimation.NONE
+            : BoxPointer.PopupAnimation.FULL);
     }
 }
 
 /**
- * Extracts the associated Shell.App instance from a notification source.
- *
- * @param {object|null} source - Message tray notification source.
- * @returns {Shell.App|null} Associated application or null.
+ * Close a PopupMenu across GNOME Shell 50 and 51+.
  */
-export function notificationSourceApp(source) {
-    return source?.app ?? source?._app ?? null;
+export function closePopupMenu(menu, animate = true) {
+    if (!menu) return;
+    if (SHELL_MAJOR >= 51) {
+        menu.close({ animate: animate !== false });
+    } else {
+        menu.close(animate === false
+            ? BoxPointer.PopupAnimation.NONE
+            : BoxPointer.PopupAnimation.FULL);
+    }
 }
 
 /**
- * Resolves the application associated with a drag source delegate.
- *
- * @param {object|null} source - DND drag source object.
- * @returns {Shell.App|null} Associated application or null.
+ * Add an actor to GNOME Shell chrome across Shell 50 (accepts affectsInputRegion)
+ * and Shell 51+ (removed affectsInputRegion; Params.parse throws if passed).
  */
-export function dragSourceApp(source) {
-    return source?.app ?? source?._delegate?.app ?? null;
+function chromeOptions({ affectsStruts = false, affectsInputRegion = true, trackFullscreen = false } = {}) {
+    return SHELL_MAJOR >= 51 ? { affectsStruts, trackFullscreen }
+        : { affectsStruts, affectsInputRegion, trackFullscreen };
+}
+
+export function addChromeSafe(actor, options) {
+    Main.layoutManager.addChrome(actor, chromeOptions(options));
+}
+
+export function trackChromeSafe(actor, options) {
+    Main.layoutManager.trackChrome(actor, chromeOptions(options));
 }
 
 /**
- * Assigns a drag-and-drop delegate to a Clutter actor for Shell DND dispatching.
- *
- * @param {Clutter.Actor} actor - Clutter actor receiving the delegate.
- * @param {object} delegate - Delegate object implementing handleDragOver / acceptDrop.
- * @returns {void}
+ * Resolve the target Clutter.Actor for a Clutter.Event across GNOME Shell 50
+ * (`ev.get_source()`) and GNOME Shell 51+ (where `ev.get_source()` returns null
+ * in stage `captured-event` handlers and `global.stage.get_event_actor(ev)` must be used).
  */
-export function setDropDelegate(actor, delegate) {
-    actor._delegate = delegate;
-}
-
-/**
- * Determines whether a physical monitor currently contains a fullscreen window.
- * Confines display server differences between Mutter versions.
- *
- * @param {number} index - Physical monitor index.
- * @returns {boolean} True if any window on the monitor is fullscreen.
- */
-export function monitorInFullscreen(index) {
+export function eventTargetActor(ev) {
+    if (!ev) return null;
     try {
-        if (typeof global.display?.get_monitor_in_fullscreen === 'function')
-            return global.display.get_monitor_in_fullscreen(index);
-        const monitor = Main.layoutManager.monitors?.[index];
-        return Boolean(monitor?.inFullscreen ?? monitor?.in_fullscreen);
+        const actor = global.stage?.get_event_actor?.(ev);
+        if (actor) return actor;
+    } catch {}
+    try {
+        const src = ev.get_source?.();
+        if (src) return src;
+    } catch {}
+    try {
+        const [sx, sy] = ev.get_coords();
+        return global.stage?.get_actor_at_pos?.(Clutter.PickMode.REACTIVE, sx, sy) ?? null;
+    } catch {}
+    return null;
+}
+
+/**
+ * Test whether stage coordinates (sx, sy) fall inside a mapped actor's transformed bounds.
+ */
+export function actorContainsPoint(actor, sx, sy) {
+    if (!actor || !actor.visible) return false;
+    try {
+        const [ax, ay] = actor.get_transformed_position();
+        const [aw, ah] = actor.get_transformed_size();
+        return aw > 0 && ah > 0 && sx >= ax && sx <= ax + aw && sy >= ay && sy <= ay + ah;
     } catch {
-                warnOnce('monitor-fullscreen', 'Monitor fullscreen state is unavailable.');
         return false;
     }
 }
 
-/**
- * Displays a desktop notification banner via GNOME Shell's Main.notify API.
- *
- * @param {string} title - Main notification title.
- * @param {string} [detail=''] - Optional secondary notification body text.
- * @param {boolean} [error=false] - Whether to style and sound as an error notification.
- * @returns {void}
- */
-export function notifyUser(title, detail = '', error = false) {
+export function monitorInFullscreen(monitorIndex) {
+    if (monitorIndex == null || monitorIndex < 0) return false;
     try {
-        if (error) Main.notifyError(title, detail);
-        else Main.notify(title, detail);
+        if (typeof global.display?.get_monitor_in_fullscreen === 'function')
+            return Boolean(global.display.get_monitor_in_fullscreen(monitorIndex));
+    } catch {}
+    const mon = Main.layoutManager?.monitors?.[monitorIndex];
+    return mon?.inFullscreen ?? mon?.in_fullscreen ??
+        hasFullscreenWindowOnMonitor(listAllWindows(), monitorIndex, global.workspace_manager?.get_active_workspace());
+}
+
+export function listAllWindows() {
+    try {
+        if (typeof global.display?.list_all_windows === 'function')
+            return global.display.list_all_windows() ?? [];
+    } catch {}
+    try {
+        const ws = global.workspace_manager?.get_active_workspace?.();
+        if (ws) return ws.list_windows() ?? [];
+    } catch {}
+    try {
+        return (global.get_window_actors?.() ?? [])
+            .map(a => a.meta_window)
+            .filter(Boolean);
+    } catch {}
+    return [];
+}
+
+export function overviewDash() {
+    return Main.overview?.dash ?? null;
+}
+
+/**
+ * Safely hide GNOME Shell Overview without throwing
+ * `Invalid overview shown transition from HIDDEN to HIDING`.
+ */
+export function hideOverviewSafe() {
+    try {
+        if (Main.overview?.visible && Main.overview.visibleTarget !== false)
+            Main.overview.hide();
+    } catch {}
+}
+
+export function messageTray() {
+    return Main.messageTray ?? null;
+}
+
+export function messageTraySources() {
+    const tray = messageTray();
+    if (!tray || typeof tray.getSources !== 'function') return null;
+    try {
+        return tray.getSources() ?? [];
     } catch {
-                warnOnce('notify-user', 'Shell notifications are unavailable.');
+        return null;
     }
+}
+
+export function notificationSourceApp(source) {
+    return source?.app ?? source?._app ?? null;
+}
+
+export function dragSourceApp(source) {
+    return source?.app ?? source?._delegate?.app ?? null;
+}
+
+export function setDropDelegate(actor, delegate) {
+    if (actor) actor._delegate = delegate;
+}
+
+export function notifyUser(title, detail = '', isError = false) {
+    try {
+        if (isError && typeof Main.notifyError === 'function')
+            Main.notifyError(title, detail);
+        else if (typeof Main.notify === 'function')
+            Main.notify(title, detail);
+    } catch {}
 }

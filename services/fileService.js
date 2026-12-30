@@ -1,268 +1,487 @@
-// Filesystem utilities for Downloads and Trash operations.
+// Async GIO file enumeration, Downloads & Trash directory monitors,
+// folder metadata resolver, and bounded GIcon LRU caches.
+// Uses only Gio/GLib (zero Shell/St imports) for clean modularity and GJS testing.
 
-import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 
-import { logError } from '../core/utils.js';
+const MAX_ICON_CACHE = 128;
+const LISTING_CACHE_CAP = 16;
+const LISTING_TTL_US = 300 * 1000 * 1000; // 5 min TTL (invalidated live by FileMonitor)
+const LOC_CACHE_CAP = 64;
+const LOC_TTL_US = 60 * 1000 * 1000;
+const LOC_FAIL_TTL_US = 15 * 1000 * 1000;
 
-// Promisify the async Gio calls used below (idempotent at module load).
-Gio._promisify(Gio.File.prototype, 'enumerate_children_async');
-Gio._promisify(Gio.File.prototype, 'delete_async');
-Gio._promisify(Gio.FileEnumerator.prototype, 'next_files_async');
-Gio._promisify(Gio.FileEnumerator.prototype, 'close_async');
+const ATTRS_HEAVY =
+    'standard::name,standard::display-name,standard::icon,standard::type,' +
+    'standard::size,thumbnail::path';
+const ATTRS_SCAN_NEWEST = 'standard::name,standard::type,time::modified';
+const ATTRS_SCAN_NAME = 'standard::name,standard::display-name,standard::type';
+const ATTRS_SCAN_TYPE = 'standard::name,standard::type,standard::content-type';
 
-/**
- * Resolves the user's standard XDG Downloads directory as a Gio.File instance.
- *
- * @returns {Gio.File} GIO file object for the downloads directory.
- */
-export function downloadsDir() {
-    const path = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) ??
-        GLib.build_filenamev([GLib.get_home_dir(), 'Downloads']);
-    return Gio.File.new_for_path(path);
+const themedIconCache = new Map();
+const fileIconCache = new Map();
+const listingCache = new Map();
+const inFlightListings = new Set();
+
+function lruGet(map, key) {
+    const val = map.get(key);
+    if (val === undefined) return undefined;
+    map.delete(key);
+    map.set(key, val);
+    return val;
 }
 
-/**
- * Resolves the URI string corresponding to the user's standard XDG Downloads directory.
- *
- * @returns {string} File URI string (e.g. 'file:///home/user/Downloads').
- */
+function lruSet(map, key, value, cap) {
+    if (map.has(key)) map.delete(key);
+    else if (map.size >= cap) map.delete(map.keys().next().value);
+    map.set(key, value);
+}
+
+export function getCachedThemedIcon(name, useFallbacks = true) {
+    const key = `${useFallbacks ? 'f:' : 'n:'}${name}`;
+    let icon = lruGet(themedIconCache, key);
+    if (!icon) {
+        icon = useFallbacks
+            ? Gio.ThemedIcon.new_with_default_fallbacks(name)
+            : new Gio.ThemedIcon({ name });
+        lruSet(themedIconCache, key, icon, MAX_ICON_CACHE);
+    }
+    return icon;
+}
+
+export function getCachedFileIcon(pathOrUri) {
+    let icon = lruGet(fileIconCache, pathOrUri);
+    if (!icon) {
+        const file = pathOrUri.includes('://')
+            ? Gio.File.new_for_uri(pathOrUri)
+            : Gio.File.new_for_path(pathOrUri);
+        icon = new Gio.FileIcon({ file });
+        lruSet(fileIconCache, pathOrUri, icon, MAX_ICON_CACHE);
+    }
+    return icon;
+}
+
+export function thumbnailPathForFileInfo(info) {
+    if (!info) return null;
+    try {
+        const thumb = info.get_attribute_byte_string('thumbnail::path');
+        if (thumb) return thumb;
+    } catch {}
+    return null;
+}
+
+export function thumbnailUriForFileInfo(info) {
+    const path = thumbnailPathForFileInfo(info);
+    return path ? Gio.File.new_for_path(path).get_uri().replace(/"/g, '%22') : null;
+}
+
+export function iconForFileInfo(info) {
+    if (!info) return getCachedThemedIcon('text-x-generic');
+    const thumb = thumbnailPathForFileInfo(info);
+    if (thumb) return getCachedFileIcon(thumb);
+    return info.get_icon?.() ?? getCachedThemedIcon('text-x-generic');
+}
+
+export function clearFileCaches() {
+    for (const scan of inFlightListings) scan.cancellable.cancel();
+    inFlightListings.clear();
+    themedIconCache.clear();
+    fileIconCache.clear();
+    listingCache.clear();
+}
+
+export function invalidateFolderCache(folderUri = null) {
+    for (const [key, entry] of listingCache) {
+        if (!folderUri || entry.uri === folderUri) listingCache.delete(key);
+    }
+    // Existing readers may finish. A newer request must not reuse their result.
+    for (const scan of inFlightListings) {
+        if (!folderUri || scan.uri === folderUri) scan.stale = true;
+    }
+}
+
+export function downloadsDir() {
+    const dir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD);
+    return Gio.File.new_for_path(dir || GLib.build_filenamev([GLib.get_home_dir(), 'Downloads']));
+}
+
 export function downloadsUri() {
     return downloadsDir().get_uri();
 }
 
-// Use GIO's virtual Trash backend instead of assuming every trashed item lives
-// in $XDG_DATA_HOME/Trash. The same URI is what the dock opens, so state and
-// Empty Trash cover mounted-volume trash backends as well when GIO exposes
-// them through the desktop Trash implementation.
-/**
- * Returns a Gio.File instance pointing to the desktop Trash backend ('trash:///').
- *
- * @returns {Gio.File} GIO file object representing the trash location.
- */
-export function trashDir() {
-    return Gio.File.new_for_uri('trash:///');
+// Wrap these calls locally without changing GIO prototypes in the Shell process.
+function gioAsync(start, finish) {
+    return new Promise((resolve, reject) => {
+        start((source, result) => {
+            try { resolve(finish.call(source, result)); }
+            catch (error) { reject(error); }
+        });
+    });
 }
 
-/**
- * Asynchronously determines whether the desktop Trash contains at least one item.
- *
- * @param {Gio.Cancellable|null} [cancellable=null] - Optional operation cancellable.
- * @returns {Promise<boolean>} True if trash contains at least one file or folder.
- */
-export async function trashHasFiles(cancellable = null) {
-    let en;
+function openDirectory(folder, attrs, cancellable) {
+    return gioAsync(done => folder.enumerate_children_async(
+        attrs, Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, cancellable, done
+    ), folder.enumerate_children_finish);
+}
+
+function readBatch(enumerator, size, cancellable) {
+    return gioAsync(done => enumerator.next_files_async(
+        size, GLib.PRIORITY_DEFAULT, cancellable, done
+    ), enumerator.next_files_finish);
+}
+
+async function trashHasFiles(folder, cancellable) {
+    const enumerator = await openDirectory(folder, 'standard::name', cancellable);
     try {
-        en = await trashDir().enumerate_children_async(
-            'standard::name', Gio.FileQueryInfoFlags.NONE,
-            GLib.PRIORITY_DEFAULT, cancellable);
-    } catch (error) {
-        if (error.matches?.(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_FOUND))
-            return false;
-        throw error;
-    }
-    try {
-        const entries = await en.next_files_async(1, GLib.PRIORITY_DEFAULT, cancellable);
-        return entries.length > 0;
+        return (await readBatch(enumerator, 1, cancellable)).length > 0;
     } finally {
-        try { await en.close_async(GLib.PRIORITY_DEFAULT, null); } catch {}
+        enumerator.close_async(GLib.PRIORITY_DEFAULT, null, null);
     }
 }
 
-// Use the same native GIO operation exposed by `gio trash --empty` instead of
-// recursively deleting children of trash:///. The latter can fail on some
-// Trash backends even though the native GIO operation succeeds.
-// The returned cancellable lets the owning controller stop the in-flight wait
-// and terminate the helper process during teardown.
 /**
- * Asynchronously empties the desktop Trash using the native GIO helper process ('gio trash --empty').
- *
- * @param {Function|null} [onDone=null] - Optional callback receiving ({ deleted: number, failed: number, cancelled: boolean }).
- * @returns {Gio.Cancellable} Cancellable allowing caller to terminate the process during teardown.
+ * Empty Trash asynchronously via `gio trash --empty` with cancellation support.
+ * Callback is always invoked asynchronously so callers never suffer sync re-entrancy.
  */
-export function emptyTrash(onDone = null) {
+export function emptyTrash(onDone) {
     const cancellable = new Gio.Cancellable();
-    const result = { deleted: 0, failed: 0, cancelled: false };
-    const gioPath = GLib.find_program_in_path('gio');
-
-    if (!gioPath) {
-        result.failed = 1;
-        logError(new Error('gio executable not found in PATH'), 'emptyTrash');
-        try { onDone?.(result); }
-        catch (error) { logError(error, 'emptyTrash completion'); }
-        return cancellable;
-    }
-
-    let process;
-    let cancelId = 0;
     try {
-        process = Gio.Subprocess.new(
-            [gioPath, 'trash', '--empty'],
-            Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE,
+        const proc = Gio.Subprocess.new(
+            ['gio', 'trash', '--empty'],
+            Gio.SubprocessFlags.STDERR_SILENCE
         );
-
-        cancelId = cancellable.connect(() => {
-            try { process.force_exit(); } catch {}
+        const cancelId = cancellable.connect(() => {
+            try { proc.force_exit(); } catch {}
         });
-
-        process.wait_check_async(cancellable, (_process, asyncResult) => {
-            if (cancelId) {
-                try { cancellable.disconnect(cancelId); } catch {}
-                cancelId = 0;
+        proc.wait_check_async(cancellable, (p, res) => {
+            cancellable.disconnect(cancelId);
+            if (cancellable.is_cancelled()) {
+                onDone?.({ ok: false, cancelled: true, error: null });
+                return;
             }
-
-            result.cancelled = cancellable.is_cancelled();
             try {
-                const ok = process.wait_check_finish(asyncResult);
-                if (!result.cancelled) {
-                    result.failed = ok ? 0 : 1;
-                    if (!ok)
-                        logError(new Error('gio trash --empty failed'), 'emptyTrash');
-                }
+                p.wait_check_finish(res);
+                onDone?.({ ok: true, cancelled: false, error: null });
             } catch (error) {
-                if (!result.cancelled) {
-                    result.failed = 1;
-                    logError(error, 'emptyTrash');
-                }
+                onDone?.({ ok: false, cancelled: false, error });
             }
-
-            try { onDone?.(result); }
-            catch (error) { logError(error, 'emptyTrash completion'); }
         });
     } catch (error) {
-        if (cancelId) {
-            try { cancellable.disconnect(cancelId); } catch {}
-            cancelId = 0;
-        }
-        result.cancelled = cancellable.is_cancelled();
-        if (!result.cancelled) {
-            result.failed = 1;
-            logError(error, 'emptyTrash');
-        }
-        try { onDone?.(result); }
-        catch (completionError) { logError(completionError, 'emptyTrash completion'); }
+        Promise.resolve().then(() => onDone?.({ ok: false, cancelled: cancellable.is_cancelled(), error }));
     }
-
     return cancellable;
 }
 
-// GIcon Caching
-const MAX_ICON_CACHE_ENTRIES = 128;
-const _fileIconCache = new Map();
-const _themedIconCache = new Map();
+export function trashFileAsync(file, cancellable = null) {
+    return gioAsync(done => file.trash_async(GLib.PRIORITY_DEFAULT, cancellable, done),
+        file.trash_finish);
+}
 
-/**
- * Get or create a cached Gio.ThemedIcon for the specified icon name.
- *
- * @param {string} name - Icon name (e.g., 'folder', 'folder-download', 'text-x-generic')
- * @param {boolean} [useFallbacks=false] - Whether to create with default fallbacks
- * @returns {Gio.ThemedIcon|null}
- */
-export function getCachedThemedIcon(name, useFallbacks = false) {
-    if (!name || typeof name !== 'string') return null;
-    const key = useFallbacks ? `${name}:fb` : name;
-    const cached = _themedIconCache.get(key);
-    if (cached) {
-        // Refresh LRU order
-        _themedIconCache.delete(key);
-        _themedIconCache.set(key, cached);
-        return cached;
+// Keep only the requested prefix in sorted order. Most files fall after the
+// current cutoff and cost a single comparison. Upper-bound insertion keeps ties stable.
+function insertCandidate(items, item, compare, limit) {
+    if (items.length === limit && compare(item, items[limit - 1]) >= 0) return;
+    let lo = 0;
+    let hi = items.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (compare(item, items[mid]) < 0) hi = mid;
+        else lo = mid + 1;
     }
+    items.splice(lo, 0, item);
+    if (items.length > limit) items.pop();
+}
+
+async function fileDetails(folder, candidate, cancellable) {
     try {
-        const icon = useFallbacks
-            ? Gio.ThemedIcon.new_with_default_fallbacks(name)
-            : Gio.ThemedIcon.new(name);
-        if (_themedIconCache.size >= MAX_ICON_CACHE_ENTRIES) {
-            const oldest = _themedIconCache.keys().next().value;
-            _themedIconCache.delete(oldest);
-        }
-        _themedIconCache.set(key, icon);
-        return icon;
+        const file = folder.get_child(candidate.name);
+        return await gioAsync(done => file.query_info_async(
+            ATTRS_HEAVY, Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, cancellable, done
+        ), file.query_info_finish);
     } catch {
-                return null;
+        return candidate.info;
     }
 }
 
-/**
- * Get or create a cached Gio.FileIcon for the specified filesystem path.
- *
- * @param {string} path - Absolute filesystem path (e.g. thumbnail path)
- * @returns {Gio.FileIcon|null}
- */
-export function getCachedFileIcon(path) {
-    if (!path || typeof path !== 'string') return null;
-    const cached = _fileIconCache.get(path);
-    if (cached) {
-        // Refresh LRU order
-        _fileIconCache.delete(path);
-        _fileIconCache.set(path, cached);
-        return cached;
-    }
-    try {
-        const file = Gio.File.new_for_path(path);
-        const icon = Gio.FileIcon.new(file);
-        if (_fileIconCache.size >= MAX_ICON_CACHE_ENTRIES) {
-            const oldest = _fileIconCache.keys().next().value;
-            _fileIconCache.delete(oldest);
-        }
-        _fileIconCache.set(path, icon);
-        return icon;
-    } catch {
-                return null;
-    }
-}
+async function runEnumerate(folder, scan, sort) {
+    const { cancellable } = scan;
+    const byName = sort === 'name';
+    const byType = sort === 'type';
+    const attrs = byName ? ATTRS_SCAN_NAME : byType ? ATTRS_SCAN_TYPE : ATTRS_SCAN_NEWEST;
+    const collate = byName || byType ? new Intl.Collator().compare : null;
+    const compare = byName ? (a, b) => collate(a.rank, b.rank)
+        : byType ? (a, b) => collate(a.rank, b.rank) || collate(a.name, b.name)
+            : (a, b) => b.rank - a.rank;
 
-/**
- * Get or create a cached Gio.ThemedIcon for a standard file extension or filename.
- *
- * @param {string} filenameOrExt - Filename or extension (e.g., 'report.pdf', 'png')
- * @returns {Gio.ThemedIcon|null}
- */
-export function getCachedIconForExtension(filenameOrExt) {
-    if (!filenameOrExt || typeof filenameOrExt !== 'string') return null;
-    const ext = filenameOrExt.includes('.')
-        ? filenameOrExt.slice(filenameOrExt.lastIndexOf('.') + 1)
-        : filenameOrExt;
-    const key = `ext:${ext.toLowerCase()}`;
-    const cached = _themedIconCache.get(key);
-    if (cached) {
-        _themedIconCache.delete(key);
-        _themedIconCache.set(key, cached);
-        return cached;
-    }
+    let total = 0;
+    const items = [];
+    const enumerator = await openDirectory(folder, attrs, cancellable);
     try {
-        const [contentType] = Gio.content_type_guess(`file.${ext}`, null);
-        const icon = contentType ? Gio.content_type_get_icon(contentType) : null;
-        if (icon) {
-            if (_themedIconCache.size >= MAX_ICON_CACHE_ENTRIES) {
-                const oldest = _themedIconCache.keys().next().value;
-                _themedIconCache.delete(oldest);
+        while (true) {
+            const batch = await readBatch(enumerator, 256, cancellable);
+            scan.started = true;
+            if (!batch?.length) break;
+            for (const info of batch) {
+                const name = info.get_name();
+                if (!name || name.startsWith('.')) continue;
+                total++;
+                const rank = byName ? info.get_display_name() ?? name
+                    : byType ? info.get_content_type() ?? ''
+                        : info.get_attribute_uint64('time::modified');
+                insertCandidate(items, { name, rank, info }, compare, scan.limit);
             }
-            _themedIconCache.set(key, icon);
-            return icon;
         }
-    } catch {}
-    return getCachedThemedIcon('text-x-generic');
+    } finally {
+        enumerator.close_async(GLib.PRIORITY_DEFAULT, null, null);
+    }
+
+    const files = await Promise.all(items.map(item => fileDetails(folder, item, cancellable)));
+    if (cancellable.is_cancelled()) throw new Error('Cancelled');
+    return { files, total, error: null };
+}
+
+function limitListing(result, limit) {
+    return result.files.length <= limit ? result : { ...result, files: result.files.slice(0, limit) };
+}
+
+export async function enumerateRecent(folder, cancellable = null, sort = 'newest', limit = 11) {
+    const cancelled = () => ({ files: [], total: 0, error: new Error('Cancelled') });
+    if (cancellable?.is_cancelled()) return cancelled();
+    limit = Math.max(1, Math.min(64, Math.trunc(limit) || 11));
+    const uri = folder.get_uri();
+    const key = `${uri}|${sort}`;
+    const cached = lruGet(listingCache, key);
+    if (cached && GLib.get_monotonic_time() - cached.at < LISTING_TTL_US &&
+        (cached.limit >= limit || cached.result.total <= cached.limit))
+        return limitListing(cached.result, limit);
+
+    // The dock icon and open stack often refresh together. Increase the shared
+    // limit until the first batch, then only join scans that can serve the request.
+    let scan;
+    for (const pending of inFlightListings) {
+        if (pending.key !== key || pending.stale || pending.cancellable.is_cancelled()) continue;
+        if (pending.started && pending.limit < limit) continue;
+        scan = pending;
+        scan.limit = Math.max(scan.limit, limit);
+        break;
+    }
+    if (!scan) {
+        scan = { key, uri, limit, readers: 0, cancellable: new Gio.Cancellable() };
+        inFlightListings.add(scan);
+        scan.promise = runEnumerate(folder, scan, sort).then(result => {
+            const prior = listingCache.get(key);
+            const at = GLib.get_monotonic_time();
+            if (!scan.stale && !scan.cancellable.is_cancelled() &&
+                (!prior || prior.limit <= scan.limit || at - prior.at >= LISTING_TTL_US))
+                lruSet(listingCache, key, { uri, at, limit: scan.limit, result }, LISTING_CACHE_CAP);
+            return result;
+        }).finally(() => inFlightListings.delete(scan));
+    }
+
+    scan.readers++;
+    const cancelId = cancellable?.connect(() => {
+        if (--scan.readers === 0) scan.cancellable.cancel();
+    });
+    try {
+        const result = await scan.promise;
+        return cancellable?.is_cancelled() ? cancelled() : limitListing(result, limit);
+    } catch (error) {
+        return { files: [], total: 0, error };
+    } finally {
+        if (cancelId) cancellable.disconnect(cancelId);
+    }
+}
+
+// Bound refresh work during long copies without repeatedly recreating a timer.
+class DirectoryWatcher {
+    constructor(folder, delay, flags = Gio.FileMonitorFlags.NONE) {
+        this._flags = flags;
+        this._folder = folder;
+        this._delay = delay;
+        this._retryDelay = 5;
+        this._retryId = 0;
+        this._refreshId = 0;
+        this._start();
+    }
+
+    _start() {
+        try {
+            this._monitor = this._folder.monitor_directory(this._flags, null);
+            this._sigId = this._monitor.connect('changed', (_monitor, file, other, event) =>
+                this._changed(file, other, event));
+            this._retryDelay = 5;
+        } catch {
+            this._retryId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, this._retryDelay, () => {
+                this._retryId = 0;
+                this._start();
+                if (this._monitor) this.refresh();
+                return GLib.SOURCE_REMOVE;
+            });
+            this._retryDelay = Math.min(300, this._retryDelay * 2);
+        }
+    }
+
+    _changed() {
+        if (this._refreshId) return;
+        this._refreshId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._delay, () => {
+            this._refreshId = 0;
+            this.refresh();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    destroy() {
+        if (this._retryId) GLib.source_remove(this._retryId);
+        if (this._refreshId) GLib.source_remove(this._refreshId);
+        this._retryId = this._refreshId = 0;
+        if (this._sigId) this._monitor.disconnect(this._sigId);
+        this._sigId = 0;
+        this._monitor?.cancel();
+        this._monitor = null;
+        this._folder = null;
+    }
+}
+
+function isDownload(file) {
+    const name = file?.get_basename();
+    return name && !name.startsWith('.') && !/\.(part|crdownload|tmp)$/.test(name);
+}
+
+export class DownloadsWatcher extends DirectoryWatcher {
+    constructor(onArrival, onChanged) {
+        super(downloadsDir(), 120, Gio.FileMonitorFlags.WATCH_MOVES);
+        this._uri = this._folder.get_uri();
+        this._onArrival = onArrival;
+        this._onChanged = onChanged;
+        this._arrival = null;
+    }
+
+    _changed(file, other, event) {
+        const events = Gio.FileMonitorEvent;
+        const renamed = event === events.RENAMED;
+        const incoming = renamed || event === events.CREATED || event === events.MOVED_IN;
+        if (!incoming && event !== events.DELETED && event !== events.MOVED_OUT &&
+            event !== events.CHANGES_DONE_HINT) return;
+        const target = renamed ? other : file;
+        const visible = isDownload(target);
+        if (!visible && !(renamed && isDownload(file))) return;
+        if (incoming && visible) this._arrival = target;
+        else if (event !== events.CHANGES_DONE_HINT && this._arrival && file?.equal(this._arrival))
+            this._arrival = null;
+        invalidateFolderCache(this._uri);
+        super._changed();
+    }
+
+    refresh() {
+        const arrival = this._arrival;
+        this._arrival = null;
+        if (arrival) this._onArrival?.(arrival);
+        this._onChanged?.();
+    }
+
+    destroy() {
+        super.destroy();
+        this._arrival = null;
+        this._onArrival = null;
+        this._onChanged = null;
+    }
+}
+
+export class TrashMonitor extends DirectoryWatcher {
+    constructor(onChange) {
+        super(Gio.File.new_for_uri('trash:///'), 200);
+        this._onChange = onChange;
+        this._isFull = null;
+        this._cancellable = null;
+        this.refresh();
+    }
+
+    get isFull() { return this._isFull === true; }
+
+    async refresh() {
+        if (!this._folder) return;
+        this._cancellable?.cancel();
+        const cancellable = new Gio.Cancellable();
+        this._cancellable = cancellable;
+        let full;
+        try { full = await trashHasFiles(this._folder, cancellable); }
+        catch { return; }
+        if (cancellable.is_cancelled()) return;
+        const previous = this._isFull;
+        this._isFull = full;
+        if (previous !== full) this._onChange?.(full, previous === false && full);
+    }
+
+    destroy() {
+        this._cancellable?.cancel();
+        this._cancellable = null;
+        this._onChange = null;
+        super.destroy();
+    }
 }
 
 /**
- * Clear the Gio.FileIcon cache.
+ * Async folder/file display name & custom metadata icon resolver with bounded LRU.
  */
-export function clearFileIconCache() {
-    _fileIconCache.clear();
-}
+export class LocationResolver {
+    constructor(onChanged) {
+        this._onChanged = onChanged;
+        this._cache = new Map();
+        this._failures = new Map();
+        this._inFlight = new Set();
+        this._cancellable = new Gio.Cancellable();
+    }
 
-/**
- * Clear the Gio.ThemedIcon cache.
- */
-export function clearThemedIconCache() {
-    _themedIconCache.clear();
-}
+    peek(uri) {
+        if (!uri) return null;
+        const now = GLib.get_monotonic_time();
+        const cached = lruGet(this._cache, uri);
+        if (cached && (now - cached.at) < LOC_TTL_US) return cached;
 
-/**
- * Clear all cached GIcons on extension disable.
- */
-export function clearIconCaches() {
-    _fileIconCache.clear();
-    _themedIconCache.clear();
+        const failedAt = this._failures.get(uri);
+        if (failedAt && (now - failedAt) < LOC_FAIL_TTL_US) return cached ?? null;
+
+        this._query(uri);
+        return cached ?? null;
+    }
+
+    async _query(uri) {
+        if (this._cancellable.is_cancelled() || this._inFlight.has(uri)) return;
+        this._inFlight.add(uri);
+        try {
+            const file = Gio.File.new_for_uri(uri);
+            const info = await gioAsync(done => file.query_info_async(
+                'standard::display-name,standard::icon,metadata::custom-icon,metadata::custom-icon-name',
+                Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_LOW, this._cancellable, done
+            ), file.query_info_finish);
+            if (this._cancellable.is_cancelled()) return;
+            const customUri = info.get_attribute_string('metadata::custom-icon');
+            const customName = info.get_attribute_string('metadata::custom-icon-name');
+            const gicon = customUri ? getCachedFileIcon(customUri)
+                : customName ? getCachedThemedIcon(customName) : info.get_icon();
+            lruSet(this._cache, uri, {
+                name: info.get_display_name() || file.get_basename() || uri,
+                gicon,
+                at: GLib.get_monotonic_time(),
+            }, LOC_CACHE_CAP);
+            this._failures.delete(uri);
+        } catch {
+            if (!this._cancellable.is_cancelled())
+                lruSet(this._failures, uri, GLib.get_monotonic_time(), LOC_CACHE_CAP);
+            return;
+        } finally {
+            this._inFlight.delete(uri);
+        }
+        this._onChanged?.();
+    }
+
+    destroy() {
+        this._cancellable.cancel();
+        this._cache.clear();
+        this._failures.clear();
+        this._inFlight.clear();
+        this._onChanged = null;
+    }
 }

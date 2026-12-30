@@ -1,78 +1,61 @@
-// Validation and serialization for user-defined dock locations.
+// Pure validator, parser, and serializer for `custom-dock-items`.
+// Zero GI/Shell dependencies — shared by both Shell runtime and GTK4 Preferences.
 
-const LOCATION_TYPES = new Set(['folder', 'file', 'url']);
-const STRUCTURE_TYPES = new Set(['separator', 'spacer']);
-const MAX_ITEMS = 32;
+export const MAX_CUSTOM_ITEMS = 32;
 
-function cleanText(value, limit) {
-    return typeof value === 'string'
-        ? value.replace(/[\r\n\0]/g, ' ').trim().slice(0, limit)
-        : '';
+const ALLOWED_TYPES = new Set(['folder', 'file', 'url', 'separator', 'spacer']);
+const URL_SCHEMES = new Set(['http', 'https']);
+const FILE_SCHEMES = new Set(['file', 'sftp', 'smb', 'dav', 'davs', 'ftp', 'mtp', 'afc', 'gphoto2']);
+
+function sanitize(str, maxLen) {
+    if (typeof str !== 'string') return '';
+    return str.replace(/[\r\n\0]+/g, ' ').trim().slice(0, maxLen);
 }
 
-/**
- * Validates and normalizes a custom dock item descriptor object into a standardized schema representation.
- *
- * @param {object|null} value - Raw item descriptor object.
- * @param {string} [fallbackId=''] - Fallback ID if missing from input.
- * @returns {object|null} Sanitized item descriptor, or null if essential fields are invalid.
- */
-export function normalizeCustomItem(value, fallbackId = '') {
-    if (!value || typeof value !== 'object') return null;
-    const type = cleanText(value.type, 16);
-    if (!LOCATION_TYPES.has(type) && !STRUCTURE_TYPES.has(type)) return null;
+export function isValidCustomUri(type, uri) {
+    if (!uri) return false;
+    const match = uri.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+    if (!match) return false;
+    const scheme = match[1].toLowerCase();
+    if (type === 'url') return URL_SCHEMES.has(scheme);
+    return FILE_SCHEMES.has(scheme);
+}
 
-    const id = cleanText(value.id, 80) || cleanText(fallbackId, 80);
+function normalizeCustomItem(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const type = sanitize(raw.type, 20).toLowerCase();
+    if (!ALLOWED_TYPES.has(type)) return null;
+
+    const id = sanitize(raw.id, 80);
     if (!id) return null;
-    if (STRUCTURE_TYPES.has(type)) return { id, type };
 
-    const uri = cleanText(value.uri, 4096);
-    if (!uri) return null;
-    return {
-        id,
-        type,
-        uri,
-        name: cleanText(value.name, 160),
-    };
+    if (type === 'separator' || type === 'spacer')
+        return { id, type };
+
+    const uri = sanitize(raw.uri, 4096);
+    if (!isValidCustomUri(type, uri)) return null;
+
+    const name = sanitize(raw.name, 160);
+    return { id, type, uri, name };
 }
 
-/**
- * Parses and validates an array of stored custom item records from GSettings.
- *
- * @param {Array<string|object>} records - Raw stored string or object records.
- * @returns {object[]} Array of validated, normalized custom item descriptor objects.
- */
 export function parseCustomItems(records) {
-    if (!Array.isArray(records)) return [];
-    const result = [];
-    const ids = new Set();
-    for (let i = 0; i < records.length && result.length < MAX_ITEMS; i++) {
-        let raw;
-        try { raw = JSON.parse(records[i]); }
-        catch { continue; }
-        const item = normalizeCustomItem(raw, `legacy-${i}`);
-        if (!item || ids.has(item.id)) continue;
-        ids.add(item.id);
-        result.push(item);
+    if (!Array.isArray(records) || records.length === 0) return [];
+    const out = [];
+    const seen = new Set();
+    for (let i = 0; i < records.length && out.length < MAX_CUSTOM_ITEMS; i++) {
+        let obj = records[i];
+        if (typeof obj === 'string') {
+            try { obj = JSON.parse(obj); } catch { continue; }
+        }
+        const item = normalizeCustomItem(obj);
+        if (!item || seen.has(item.id)) continue;
+        seen.add(item.id);
+        out.push(item);
     }
-    return result;
+    return out;
 }
 
-/**
- * Serializes an array of custom item descriptor objects into JSON strings for GSettings storage.
- *
- * @param {object[]} items - Array of normalized custom item descriptors.
- * @returns {string[]} Serialized array of JSON strings.
- */
 export function serializeCustomItems(items) {
-    const result = [];
-    const ids = new Set();
-    for (let i = 0; i < (items ?? []).length && result.length < MAX_ITEMS; i++) {
-        const item = normalizeCustomItem(items[i], `item-${i}`);
-        if (!item || ids.has(item.id)) continue;
-        ids.add(item.id);
-        result.push(JSON.stringify(item));
-    }
-    return result;
+    return parseCustomItems(items).map(item => JSON.stringify(item));
 }
-

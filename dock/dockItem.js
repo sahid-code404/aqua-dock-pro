@@ -1,672 +1,622 @@
-// Visual dock item widget (icon, indicator row, notification badge, and bounce).
+// Magnification, bounce and press feedback affect the inner visual only.
+// Indicators follow the icon along the dock but stay on the pill baseline.
 
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
-import Atk from 'gi://Atk';
-import Shell from 'gi://Shell';
 import St from 'gi://St';
 
-import { animationsEnabled, clamp, appWindowsForConfig } from '../core/utils.js';
-import { _, format, ngettext } from '../core/i18n.js';
-import { Bounce } from '../animation/bounce.js';
-import { peakTierThresholds, stableArtworkSourceSize, usePeakTier } from './iconResolution.js';
-import { indicatorMetrics, indicatorPosition } from './dockLayout.js';
+import { format, ngettext } from '../core/i18n.js';
+import { animationsEnabled, logError, sameIcon } from '../core/utils.js';
+import { indicatorLayout } from '../math/layout.js';
+import {
+    enumerateRecent,
+    iconForFileInfo,
+    thumbnailUriForFileInfo,
+} from '../services/fileService.js';
+import { createIcon } from '../ui/icons.js';
+
+// A reversal must start at the current opacity and scale. Only initialize
+// from zero when a mark was fully hidden.
+function showMark(actor, show, animate = animationsEnabled()) {
+    if (!actor) return;
+    actor.remove_all_transitions();
+    if (!animate || !actor.get_parent()?.mapped) {
+        actor.visible = show;
+        actor.opacity = show ? 255 : 0;
+        actor.set_scale(1, 1);
+        return;
+    }
+    if (show && !actor.visible) {
+        actor.opacity = 0;
+        actor.set_scale(0.76, 0.76);
+        actor.show();
+    }
+    const scale = show ? 1 : 0.8;
+    actor.ease({
+        opacity: show ? 255 : 0,
+        scale_x: scale, scale_y: scale,
+        duration: show ? 150 : 100,
+        mode: show ? Clutter.AnimationMode.EASE_OUT_CUBIC : Clutter.AnimationMode.EASE_OUT_QUAD,
+        onComplete: () => { if (!show) actor.hide(); },
+    });
+}
+
+// Stack cards are drawn back to front.
+const STACK_LAYERS = [
+    { scale: 0.72, rot: -9.5, dx: -0.09, dy: -0.17, opacity: 175 },
+    { scale: 0.80, rot:  7.5, dx:  0.09, dy: -0.11, opacity: 208 },
+    { scale: 0.89, rot: -3.2, dx: -0.03, dy: -0.05, opacity: 236 },
+    { scale: 0.96, rot:  0.0, dx:  0.0,  dy:  0.03, opacity: 255 },
+];
 
 export const DockItem = GObject.registerClass({
-    GTypeName: 'AquaDockProDockItem',
-},
-class DockItem extends St.Widget {
-    _init(entry, cfg) {
+    GTypeName: 'AquaDockItemV4',
+}, class DockItem extends St.Widget {
+    _init(entry, cfg, iconSize) {
         super._init({
             style_class: 'aqua-item',
-            reactive: true,
+            reactive: false,
             can_focus: true,
-            accessible_role: Atk.Role.PUSH_BUTTON,
-            x_expand: false,
-            y_expand: false,
-            layout_manager: new Clutter.FixedLayout(),
-        });
-        this.entry = entry;
-        this.accessible_name = this.label();
-        this._cfg = cfg;
-        // refresh() runs once before the controller's first relayout, so seed
-        // orientation from the complete settings snapshot for that first build.
-        this._vert = cfg.vertical;
-        this._isRight = cfg.position === 'right';
-
-        // Magnification state, integrated by the AnimationEngine.
-        this.scaleTarget = 1;
-        this.scaleCurrent = 1;
-        this.vel = 0;
-        this._lastBadgeScale = -1;
-
-        // While an owned transition runs, setScale() records but does not write
-        // the icon transform.
-        this._pulsing = false;
-
-        // Optional hooks set by the controller (kept null when unused so the
-        // hot path stays free).
-        this.onComposed = null;          // () => void, after each bounce/pulse frame
-        this.onAnimationSettled = null;  // () => void, when an owned transform ends
-
-        // Scaling one peak-size texture down at rest softens it, while scaling a
-        // rest-size texture up softens the magnified state. Keep both native
-        // resolutions and transform their shared wrapper. Only the closer tier
-        // is painted; Shell's normal icon filtering and HiDPI resource scale are
-        // left untouched.
-        this._gicon = entry.gicon;
-        this._stableArtwork = entry.kind === 'downloads' || entry.kind === 'folder';
-        this._peakSourceSize = this._stableArtwork
-            ? stableArtworkSourceSize(cfg.iconSize, cfg.placeIconSourceSize) : cfg.renderSize;
-        this._icon = new St.Widget({
-            style_class: 'aqua-icon-stack',
-            reactive: false,
-            layout_manager: new Clutter.FixedLayout(),
+            track_hover: false,
             clip_to_allocation: false,
-        });
-        this._icon.set_pivot_point(0.5, 1.0);
-        this._focusPill = new St.Widget({
-            style_class: 'aqua-focus-pill',
-            reactive: false,
-            visible: false,
-        });
-        this._restIcon = new St.Icon({
-            gicon: this._gicon,
-            icon_size: cfg.iconSize,
-            reactive: false,
-        });
-        this._peakIcon = new St.Icon({
-            gicon: this._gicon,
-            icon_size: this._peakSourceSize,
-            reactive: false,
-            opacity: this._stableArtwork ? 255 : 0,
-        });
-        this._peakIcon.set_pivot_point(0, 0);
-        const sourceScale = cfg.iconSize / Math.max(1, this._peakSourceSize);
-        this._peakIcon.set_scale(sourceScale, sourceScale);
-        this._icon.add_child(this._focusPill);
-        this._icon.add_child(this._restIcon);
-        this._icon.add_child(this._peakIcon);
-
-        // BoxPointer combines transformed source extents with an unscaled
-        // source content box. Anchoring to the magnified icon therefore shifts
-        // popup arrows away from the visual icon centre. Keep a tiny unscaled
-        // point actor on the visible icon edge for all context menus.
-        this._menuAnchor = new St.Widget({ reactive: false, opacity: 0 });
-        this._menuAnchor.set_size(2, 2);
-        this.add_child(this._menuAnchor);
-
-        this._peakTierThresholds = peakTierThresholds(cfg.zoomMax);
-        this._usingPeakTier = this._stableArtwork;
-        if (this._stableArtwork) this._restIcon.opacity = 0;
-        this.add_child(this._icon);
-
-        this._indicator = new St.Widget({
-            style_class: 'aqua-indic-row',
             layout_manager: new Clutter.FixedLayout(),
         });
-        // Halo children deliberately extend beyond the core indicator box.
-        this._indicator.set_clip_to_allocation(false);
-        this.add_child(this._indicator);
 
-        this._badge = new St.Label({ style_class: 'aqua-badge', visible: false });
-        this.add_child(this._badge);
-
-        this._bounce = new Bounce(
-            this._icon,
-            (h, sx, sy) => this._composeBounce(h, sx, sy),
-            () => this.onAnimationSettled?.(),
-        );
-
-        this.connect('key-focus-in', () => this._focusPill?.show());
-        this.connect('key-focus-out', () => this._focusPill?.hide());
-        this.refresh();
-        this.connect('destroy', () => {
-            this._bounce?.destroy();
-            this._bounce = null;
-            this.onComposed = null;
-            this.onAnimationSettled = null;
-        });
-    }
-
-    get gicon() { return this._gicon; }
-
-    get menuAnchor() {
-        this._positionMenuAnchor();
-        return this._menuAnchor ?? this;
-    }
-
-    _positionMenuAnchor() {
-        if (!this._menuAnchor || !this._icon || !this._cfg || this._iconBaseX == null)
-            return;
-
-        const size = this._baseIconSize ?? this._cfg.iconSize;
-        const sx = this._icon.scale_x ?? this.scaleCurrent ?? 1;
-        const sy = this._icon.scale_y ?? this.scaleCurrent ?? 1;
-        const tx = this._icon.translation_x ?? 0;
-        const ty = this._icon.translation_y ?? 0;
-        const px = this._pivotX ?? 0.5;
-        const py = this._pivotY ?? 1.0;
-        const drawnX = this._iconBaseX + tx + size * px * (1 - sx);
-        const drawnY = this._iconBaseY + ty + size * py * (1 - sy);
-        const drawnW = size * sx;
-        const drawnH = size * sy;
-
-        const gap = 8;
-        let x;
-        let y;
-        const pos = this._cfg?.position ?? (this._vert ? 'left' : 'bottom');
-        if (!this._vert) {
-            x = drawnX + drawnW / 2;
-            y = pos === 'top' ? drawnY + drawnH + gap : drawnY - gap;
-        } else if (!this._isRight) {
-            x = drawnX + drawnW + gap;
-            y = drawnY + drawnH / 2;
-        } else {
-            x = drawnX - gap;
-            y = drawnY + drawnH / 2;
-        }
-
-        this._menuAnchor.set_position(Math.round(x) - 1, Math.round(y) - 1);
-    }
-
-    setGicon(gicon) {
-        this._gicon = gicon;
-        if (this._restIcon) this._restIcon.gicon = gicon;
-        if (this._peakIcon) this._peakIcon.gicon = gicon;
-    }
-
-    setStackOpenState(isOpen, _animate = true) {
-        if (this._stackOpenState === isOpen) return;
-        this._stackOpenState = isOpen;
-    }
-
-    _syncTextureTier(scale, force = false) {
-        if (this._stableArtwork) return;
-        const peak = usePeakTier(
-            scale, this._peakTierThresholds, this._usingPeakTier, force);
-        if (peak === this._usingPeakTier) return;
-        this._usingPeakTier = peak;
-        this._restIcon.opacity = peak ? 0 : 255;
-        this._peakIcon.opacity = peak ? 255 : 0;
-    }
-
-    label() {
-        switch (this.entry.kind) {
-            case 'apps': return _('Applications');
-            case 'downloads': return _('Downloads');
-            case 'folder': return this.entry.name ?? _('Folder');
-            case 'location': return this.entry.name ?? _('Location');
-            case 'mount': return this.entry.name ?? _('Mounted device');
-            case 'trash': return _('Trash');
-            default: return this.entry.app?.get_name?.() ?? '';
-        }
-    }
-
-    // Geometry
-    relayout(cfg, containerHeadroom) {
+        this.set_pivot_point(0.5, 0.5);
+        this.entry = entry;
         this._cfg = cfg;
-        this._containerHeadroom = containerHeadroom ?? cfg.headroom;
-        const previousIndicatorGeometry = this._rIndGeometry;
+        this._iconSize = iconSize;
+        this._imageSize = 0;
+        this._geom = null;
+        this._dragging = false;
+        this._focused = false;
+        this._pressed = false;
+        this._menuActive = false;
+        this._dimmed = false;
+        this._tSx = 1;
+        this._tSy = 1;
+        this._along = this._cross = 0;
+        this._stackCancellable = null;
+        this._stackBuiltUri = null;
+        this._stackSig = '';
+        this._fadingStack = null;
+        this._lastIndKey = '';
+        this._lastBadgeKey = '';
+        this._lastGeomKey = '';
 
-        // Cache position flags to avoid string comparisons in per-frame paths.
-        const vert = cfg.vertical;
-        this._vert = vert;
-        this._isRight = cfg.position === 'right';
-
-        const mainLen = cfg.cellW;
-        const crossLen = this._containerHeadroom + cfg.dockH;
-        if (vert) this.set_size(crossLen, mainLen);
-        else this.set_size(mainLen, crossLen);
-
-        const restSize = cfg.iconSize;
-        this._icon.set_size(restSize, restSize);
-        const mainPad = Math.max(5, Math.round(restSize * 0.11));
-        const crossPad = Math.max(3, Math.round(restSize * 0.07));
-        const pillX = vert ? -crossPad : -mainPad;
-        const pillY = vert ? -mainPad : -crossPad;
-        this._focusPill.set_position(pillX, pillY);
-        this._focusPill.set_size(
-            restSize - pillX * 2,
-            restSize - pillY * 2);
-        this._restIcon.icon_size = restSize;
-        this._peakSourceSize = this._stableArtwork
-            ? stableArtworkSourceSize(restSize, cfg.placeIconSourceSize) : cfg.renderSize;
-        this._peakIcon.icon_size = this._peakSourceSize;
-        this._restIcon.set_position(0, 0);
-        this._peakIcon.set_position(0, 0);
-        const sourceScale = restSize / Math.max(1, this._peakSourceSize);
-        this._peakIcon.set_scale(sourceScale, sourceScale);
-        peakTierThresholds(cfg.zoomMax, this._peakTierThresholds);
-        const restGap = Math.round((cfg.dockH - restSize) / 2);
-        if (!vert) {
-            const iconBottomY = this._containerHeadroom + cfg.dockH - restGap;
-            this._icon.set_pivot_point(0.5, 1.0);
-            this._icon.set_position(
-                Math.round((mainLen - restSize) / 2),
-                iconBottomY - restSize);
-            this._restRect = {
-                x: Math.round((mainLen - restSize) / 2),
-                y: iconBottomY - restSize, w: restSize, h: restSize,
-            };
-        } else if (cfg.position === 'left') {
-            const iconLeftX = restGap;
-            this._icon.set_pivot_point(0.0, 0.5);
-            this._icon.set_position(iconLeftX, Math.round((mainLen - restSize) / 2));
-            this._restRect = {
-                x: iconLeftX, y: Math.round((mainLen - restSize) / 2),
-                w: restSize, h: restSize,
-            };
-        } else {
-            const iconRightX = this._containerHeadroom + cfg.dockH - restGap;
-            this._icon.set_pivot_point(1.0, 0.5);
-            this._icon.set_position(
-                iconRightX - restSize, Math.round((mainLen - restSize) / 2));
-            this._restRect = {
-                x: iconRightX - restSize, y: Math.round((mainLen - restSize) / 2),
-                w: restSize, h: restSize,
-            };
-        }
-        this._iconBaseX = this._restRect.x;
-        this._iconBaseY = this._restRect.y;
-
-        // Per-frame constants — recomputed only here.
-        this._liftProp = vert ? 'translation_x' : 'translation_y';
-        this._liftSign = vert ? (cfg.position === 'left' ? 1 : -1) : -1;
-        this._liftDenom = cfg.liftDenom;
-        if (vert) {
-            this._pivotY = 0.5;
-            this._pivotX = cfg.position === 'left' ? 0.0 : 1.0;
-        } else {
-            this._pivotX = 0.5;
-            this._pivotY = 1.0;
-        }
-
-        // Pre-cached for _positionBadge (avoids repeated property reads).
-        this._baseIconSize = restSize;
-
-        // Preserve current magnification or in-flight animation state through
-        // relayout so active projectile arcs (launch/attention bounce) or
-        // landing/pulse eases are not slammed to rest for a single frame.
-        if (this._bounce?.active) {
-            this._syncTextureTier(this.scaleCurrent, true);
-            this._icon[vert ? 'translation_y' : 'translation_x'] = 0;
-            this._bounce.recompose();
-        } else if (this._pulsing) {
-            this._syncTextureTier(this.scaleCurrent, true);
-        } else {
-            const fScale = Math.fround(this.scaleCurrent);
-            this._icon.set_scale(fScale, fScale);
-            this._syncTextureTier(this.scaleCurrent, true);
-            const lift = Math.fround(this._baseLift());
-            this._icon.translation_x = vert ? lift : 0;
-            this._icon.translation_y = vert ? 0 : lift;
-            this._iconLift = lift;
-        }
-
-        const indicatorGeometry = this._indicatorGeometryKey(cfg);
-        if (this._rRunning && indicatorGeometry !== previousIndicatorGeometry) {
-            this._indicator.destroy_all_children();
-            this._indicatorMetrics = null;
-            this._buildIndicatorDots(this._rCount);
-            this._rIndSize = cfg.indicatorSize;
-            this._rStyle = cfg.indicatorStyle;
-        } else {
-            this._positionIndicator();
-        }
-        this._rIndGeometry = indicatorGeometry;
-        this._positionBadge();
-    }
-
-    _positionIndicator() {
-        if (!this._cfg || !this._rRunning) return;
-        const cfg = this._cfg;
-        const metrics = this._indicatorMetrics ?? indicatorMetrics(
-            cfg, Math.max(1, this._rCount ?? 1));
-        const pos = indicatorPosition(
-            cfg, metrics, this._restRect, this._containerHeadroom);
-        this._indicator.set_position(pos.x, pos.y);
-    }
-
-    _positionBadge() {
-        if (!this._badge || !this._badge.visible || !this._cfg) return;
-        if (this._badgeW == null) {
-            const [, w] = this._badge.get_preferred_width(-1);
-            const [, h] = this._badge.get_preferred_height(-1);
-            this._badgeW = w;
-            this._badgeH = h;
-        }
-        const bw = this._badgeW, bh = this._badgeH;
-        const baseSize = this._baseIconSize;
-        const s = this.scaleCurrent;
-        const drawn = baseSize * s;
-        const lift = this._iconLift ?? 0;
-        const ix = this._iconBaseX + (this._vert ? lift : 0);
-        const iy = this._iconBaseY + (this._vert ? 0 : lift);
-        const drawnX = ix + baseSize * this._pivotX * (1 - s);
-        const drawnY = iy + baseSize * this._pivotY * (1 - s);
-        const cornerX = (this._vert && this._isRight) ? drawnX : drawnX + drawn;
-        const bx = Math.round(cornerX - bw * 0.6);
-        const by = Math.round(drawnY - bh * 0.4);
-        if (bx !== this._badgePX || by !== this._badgePY) {
-            this._badge.translation_x = bx;
-            this._badge.translation_y = by;
-            this._badgePX = bx;
-            this._badgePY = by;
-        }
-    }
-
-    // Running indicator + badge
-    // notifMap: optional Map<appId, count> for O(1) lookup (built once per
-    // refresh batch by the controller). Falls back to per-item lookup.
-    refresh(notifMap, activeWorkspace = undefined) {
-        const cfg = this._cfg;
-        const app = this.entry.app;
-        const windows = app ? appWindowsForConfig(app, cfg, activeWorkspace) : null;
-        const windowCount = windows?.length ?? 0;
-        const isolateMonitors = cfg.isolateMonitors === true && cfg.multiMonitor !== false;
-        const running = isolateMonitors || cfg.isolateWS
-            ? windowCount > 0
-            : app?.get_state?.() === Shell.AppState.RUNNING;
-        const multiStyle = cfg.indicatorStyle === 'dots' || cfg.indicatorStyle === 'glow-dots';
-        const count = running && multiStyle && cfg.showWindowCount
-            ? clamp(Math.max(1, windowCount), 1, 4)
-            : (running ? 1 : 0);
-
-        // A model-only refresh does not have a notification snapshot. Preserve
-        // the last known badge in that case; a tray refresh passes a Map and
-        // replaces it. This prevents favourite/app-state changes from briefly
-        // clearing otherwise valid badges.
-        let notif = cfg.showBadges ? (this._rNotif ?? 0) : 0;
-        if (cfg.showBadges && app?.get_id && notifMap) {
-            notif = notifMap.get(app.get_id()) ?? 0;
-        }
-        this._updateAccessibleName(running, windowCount, notif);
-
-        this._rIndGeometry ??= this._indicatorGeometryKey(cfg);
-        const indicatorChanged = running !== this._rRunning || count !== this._rCount ||
-            cfg.indicatorStyle !== this._rStyle || cfg.indicatorColor !== this._rColor ||
-            cfg.showWindowCount !== this._rWinCount || cfg.indicatorSize !== this._rIndSize;
-        const badgeChanged = notif !== this._rNotif || cfg.showBadges !== this._rBadges ||
-            cfg.badgeColor !== this._rBadgeColor ||
-            cfg.badgeTextColor !== this._rBadgeTextColor;
-        if (!indicatorChanged && !badgeChanged) return;
-
-        this._rRunning = running; this._rCount = count; this._rNotif = notif;
-        this._rStyle = cfg.indicatorStyle; this._rColor = cfg.indicatorColor;
-        this._rBadges = cfg.showBadges; this._rBadgeColor = cfg.badgeColor;
-        this._rBadgeTextColor = cfg.badgeTextColor;
-        this._rWinCount = cfg.showWindowCount;
-        this._rIndSize = cfg.indicatorSize;
-
-        if (badgeChanged) {
-            if (notif > 0) {
-                const newText = notif > 99 ? '99+' : String(notif);
-                if (newText !== this._badge.text) {
-                    this._badge.text = newText;
-                    this._badgeW = null;
-                }
-                const bc = cfg.badgeColor;
-                const btc = cfg.badgeTextColor;
-                let style = '';
-                if (bc) style += `background-color: ${bc};`;
-                if (btc) style += ` color: ${btc};`;
-                this._badge.set_style(style);
-                this._badge.visible = true;
-                this._positionBadge();
-            } else {
-                this._badge.visible = false;
-            }
-        }
-
-        if (indicatorChanged) {
-            this._indicator.visible = !!running;
-            this._indicator.destroy_all_children();
-            this._indicatorMetrics = null;
-            if (running) this._buildIndicatorDots(count);
-        }
-    }
-
-    _updateAccessibleName(running, windowCount, notifications) {
-        const name = this.label();
-        if (!this._cfg.announceItemStatus || this.entry.kind !== 'app') {
-            if (this.accessible_name !== name) this.accessible_name = name;
-            return;
-        }
-        const status = [name];
-        if (running) {
-            status.push(windowCount > 0
-                ? format(ngettext('%d open window', '%d open windows', windowCount), windowCount)
-                : _('running'));
-        }
-        if (notifications > 0)
-            status.push(format(ngettext('%d notification', '%d notifications', notifications), notifications));
-        const accessibleName = status.join(', ');
-        if (this.accessible_name !== accessibleName)
-            this.accessible_name = accessibleName;
-    }
-
-    _buildIndicatorDots(count) {
-        const cfg = this._cfg;
-        const vert = this._vert;
-        const style = cfg.indicatorStyle;
-        const metrics = indicatorMetrics(cfg, count);
-        const dw = metrics.width;
-        const dh = metrics.height;
-        const spacing = metrics.spacing;
-
-        const step = (vert ? dh : dw) + spacing;
-        const dotClass = `aqua-dot aqua-indic-${style}`;
-        const dotStyle = `background-color: ${cfg.indicatorColor};`;
-        const positions = [];
-        for (let i = 0; i < count; i++) {
-            positions.push(vert ? [0, i * step] : [i * step, 0]);
-        }
-
-        // Shell's CSS shadows are unreliable on moving dock actors. A few faint,
-        // static layers provide a soft falloff without involving Mutter's shadow
-        // renderer or doing any work during magnification.
-        if (style === 'glow' || style === 'glow-dots')
-            this._addIndicatorGlow(
-                positions, dw, dh, cfg.indicatorColor, metrics.glowPads);
-
-        for (const [x, y] of positions) {
-            const dot = new St.Widget({ style_class: dotClass });
-            dot.set_size(dw, dh);
-            dot.set_style(dotStyle);
-            dot.set_position(x, y);
-            this._indicator.add_child(dot);
-        }
-        this._indicatorMetrics = metrics;
-        this._indicator.set_size(metrics.indicW, metrics.indicH);
-        this._positionIndicator();
-    }
-
-    _indicatorGeometryKey(cfg) {
-        return [
-            cfg.indicatorSize,
-            cfg.autoShrinkFactor ?? 1,
-            cfg.shrunk === true ? 1 : 0,
-            cfg.iconSize,
-            cfg.cellW,
-            cfg.dockH,
-            cfg.indicatorStyle,
-            cfg.vertical ? 1 : 0,
-        ].join(':');
-    }
-
-    _addIndicatorGlow(positions, width, height, color, glowPads) {
-        const layers = [
-            [glowPads[0] ?? 0, 6],
-            [glowPads[1] ?? 0, 12],
-            [glowPads[2] ?? 0, 24],
-        ];
-
-        // Add every halo before the solid indicators so overlapping glows can
-        // blend naturally without tinting a neighbouring dot's core.
-        for (const [padding, opacity] of layers) {
-            const haloW = width + padding * 2;
-            const haloH = height + padding * 2;
-            const radius = Math.ceil(Math.min(haloW, haloH) / 2);
-            const haloStyle =
-                `background-color: ${color}; border-radius: ${radius}px;`;
-            for (const [x, y] of positions) {
-                const halo = new St.Widget({ reactive: false, opacity });
-                halo.set_size(haloW, haloH);
-                halo.set_position(x - padding, y - padding);
-                halo.set_style(haloStyle);
-                this._indicator.add_child(halo);
-            }
-        }
-    }
-
-    // Magnification visual
-    setScale(scale) {
-        this.scaleCurrent = scale;
-        if (this._bounce?.active || this._pulsing) return;
-        if (this._easingToRest) {
-            this._easingToRest = false;
-            try { this._icon.remove_all_transitions(); } catch {}
-            if (this._badge?.visible) {
-                try { this._badge.remove_all_transitions(); } catch {}
-            }
-        }
-        this._syncTextureTier(scale);
-        const fScale = Math.fround(scale);
-        if (this._lastScale !== fScale) {
-            this._lastScale = fScale;
-            this._icon.set_scale(fScale, fScale);
-        }
-        const lift = Math.fround(this._baseLift());
-        if (this._iconLift !== lift) {
-            this._icon[this._liftProp] = lift;
-            this._iconLift = lift;
-        }
-        if (this._badge?.visible && Math.abs(scale - this._lastBadgeScale) >= 0.005) {
-            this._lastBadgeScale = scale;
-            this._positionBadge();
-        }
-    }
-
-    _baseLift() {
-        const lift = this._cfg.hoverLift * ((this.scaleCurrent - 1) * this._liftDenom);
-        return this._liftSign * Math.max(0, lift);
-    }
-
-    easeToRest(duration = 200) {
-        if (!this._icon || this._bounce?.active || this._pulsing) return;
-        const restScale = 1;
-        this._lastScale = NaN;
-        this._lastBadgeScale = -1;
-        this._icon.remove_all_transitions();
-        this._icon[this._vert ? 'translation_y' : 'translation_x'] = 0;
-        this._iconLift = 0;
-        if (!animationsEnabled()) {
-            this._easingToRest = false;
-            this._icon[this._liftProp] = 0;
-            this._syncTextureTier(1, true);
-            this._icon.set_scale(restScale, restScale);
-            if (this._badge?.visible) this._positionBadge();
-            return;
-        }
-        this._easingToRest = true;
-        this._icon.ease({
-            scale_x: restScale, scale_y: restScale,
-            [this._liftProp]: 0, duration,
-            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            onComplete: () => {
-                this._easingToRest = false;
-                if (!this._icon || this._icon.is_destroyed?.() || this.is_destroyed?.()) return;
-                this._syncTextureTier(1, true);
-            },
+        // Inner visual layer receives magnification scale + hover lift + bounce
+        this._visual = new St.Widget({
+            style_class: 'aqua-item-visual',
+            reactive: false,
+            clip_to_allocation: false,
+            layout_manager: new Clutter.FixedLayout(),
         });
-        if (this._badge?.visible) {
-            this._positionBadge();
+        this.add_child(this._visual);
+
+        this._icon = createIcon({
+            style_class: 'aqua-item-icon',
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._visual.add_child(this._icon);
+
+        this._stackBox = null;
+        this._badge = null;
+        this._badgeLabel = null;
+        this._indicatorBox = null;
+
+        this.configureGeometry(iconSize, cfg);
+        this.updateEntry(entry, cfg);
+    }
+
+    get isDragging() { return this._dragging; }
+    set isDragging(val) {
+        this.remove_transition('opacity');
+        this._dragging = Boolean(val);
+        this.opacity = this._dragging ? 0 : 255;
+    }
+
+    setKeyboardFocused(focused) {
+        if (this._focused === focused) return;
+        this._focused = focused;
+        if (focused) this._visual.add_style_class_name('aqua-item-focused');
+        else this._visual.remove_style_class_name('aqua-item-focused');
+    }
+
+    setPressed(pressed) {
+        this._pressed = Boolean(pressed);
+        this._syncPress();
+    }
+
+    setMenuActive(active) {
+        this._menuActive = Boolean(active);
+        this._syncPress();
+    }
+
+    _syncPress(immediate = false) {
+        const dim = this._pressed || this._menuActive;
+        if (!immediate && this._dimmed === dim) return;
+        this._dimmed = dim;
+        // A brightness effect flattens the magnified subtree into a tile-sized
+        // texture. Change opacity directly so the source texture stays sharp.
+        const actor = this._stackBox ?? this._icon;
+        const opacity = dim ? 201 : 255;
+        if (immediate || !actor.mapped || !animationsEnabled()) {
+            actor.remove_transition('opacity');
+            actor.opacity = opacity;
+        } else {
+            actor.ease({opacity, duration: dim ? 60 : 110, mode: Clutter.AnimationMode.EASE_OUT_CUBIC});
         }
     }
 
-    settleMotion() {
-        if (!this._icon || this._dragging) return;
-        try { this._icon.remove_all_transitions(); } catch {}
-        this._bounce?.cancel();
-        this._pulsing = false;
-        this.vel = 0;
-        this.scaleCurrent = this.scaleTarget;
-        this._syncTextureTier(this.scaleCurrent, true);
-        this._icon.opacity = 255;
-        const fScale = Math.fround(this.scaleCurrent);
-        this._icon.set_scale(fScale, fScale);
-        const lift = Math.fround(this._baseLift());
-        this._icon.translation_x = this._vert ? lift : 0;
-        this._icon.translation_y = this._vert ? 0 : lift;
-        this._iconLift = lift;
-        if (this._badge?.visible) {
-            this._lastBadgeScale = this.scaleCurrent;
-            this._positionBadge();
-        }
-        this.onAnimationSettled?.();
-    }
-
-    // Bounce + pulse
-    bounce(height = 24, opts = {}) {
-        if (height <= 0 || !this._icon) return;
-        // Clear in-flight eases so the bounce is the sole transform driver.
-        this._icon.remove_all_transitions();
-        this._pulsing = false;
-        this._bounce.start(height, opts);
-    }
-
-    stopBounce() { this._bounce?.stopLaunch(); }
-
-    _composeBounce(heightPx, sx, sy) {
-        if (!this._icon) return;
-        const magScale = Math.fround(this.scaleCurrent);
-        this._syncTextureTier(this.scaleCurrent);
-        this._icon.set_scale(Math.fround(magScale * sx), Math.fround(magScale * sy));
-        const lift = Math.fround(this._baseLift() + this._liftSign * (heightPx || 0));
-        this._icon[this._liftProp] = lift;
-        this._icon[this._vert ? 'translation_y' : 'translation_x'] = 0;
-        this._iconLift = lift;
-        if (this._badge?.visible) this._positionBadge();
-        this.onComposed?.();
-    }
-
-    // Quick scale pulse (folder "expand" on file arrival): grows past the
-    // magnified size and back, composing over magnification. setScale becomes
-    // record-only for the pulse's lifetime so the mag loop can't fight the ease.
-    pulseScale(factor = 1.18, onDone = null) {
-        if (!this._icon) { onDone?.(); return; }
-        const base = this.scaleCurrent;
-        this._icon.remove_all_transitions();
-        if (!animationsEnabled()) {
-            this._pulsing = false;
-            this._icon.set_scale(base, base);
-            onDone?.();
+    playEntrance(returning = false) {
+        this.remove_all_transitions();
+        this.can_focus = true;
+        if (!animationsEnabled() || !this.mapped) {
+            this.opacity = 255;
+            this.set_scale(1, 1);
             return;
         }
-        this._pulsing = true;
-        this._icon.ease({
-            scale_x: base * factor, scale_y: base * factor, duration: 130,
-            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            onComplete: () => {
-                if (!this._icon || this._icon.is_destroyed?.()) {
-                    this._pulsing = false;
-                    onDone?.();
-                    return;
-                }
-                const b = this.scaleCurrent;
-                this._icon.ease({
-                    scale_x: b, scale_y: b, duration: 120,
-                    mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD,
-                    onComplete: () => {
-                        this._pulsing = false;
-                        if (this._icon && !this._icon.is_destroyed?.()) {
-                            this.setScale(this.scaleCurrent);
-                        }
-                        onDone?.();
-                    },
+        if (!returning) {
+            this.opacity = 0;
+            this.set_scale(0.86, 0.86);
+        }
+        this.ease({
+            opacity: 255, scale_x: 1, scale_y: 1,
+            duration: 180, mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+        });
+    }
+
+    playExit(onComplete) {
+        this.can_focus = false;
+        this.ease({
+            opacity: 0, scale_x: 0.8, scale_y: 0.8,
+            duration: 115, mode: Clutter.AnimationMode.EASE_OUT_QUAD, onComplete,
+        });
+    }
+
+    configureGeometry(iconSize, cfg, geom = null) {
+        this._cfg = cfg;
+        this._iconSize = iconSize;
+        if (geom) this._geom = geom;
+
+        const geomKey = `${iconSize}|${cfg.position}|` +
+            `${geom?.dockH ?? cfg.dockH ?? 0}|${geom?.iconCrossOffset ?? 0}`;
+        if (geomKey === this._lastGeomKey) {
+            this._updateIndicators();
+            this._updateBadge();
+            return;
+        }
+        this._lastGeomKey = geomKey;
+
+        this.set_size(iconSize, iconSize);
+        this._visual.set_size(iconSize, iconSize);
+        this._visual.set_position(0, 0);
+
+        // Anchor the scale pivot to the screen-facing edge.
+        this._pivotX = cfg.position === 'left' ? 0 : cfg.position === 'right' ? 1 : 0.5;
+        this._pivotY = cfg.vertical ? 0.5 : 1;
+        this._visual.set_pivot_point(this._pivotX, this._pivotY);
+        this._aligned = false;
+        this._sizeIcon(iconSize);
+
+        this._updateIndicators();
+        this._updateBadge();
+    }
+
+    // St.Icon resolves the theme and monitor scale. Request the exact pixel
+    // footprint when stationary, with a single larger texture during the sweep.
+    _sizeIcon(size) {
+        this._imageSize = size;
+        if (this._stackBox) {
+            this._layoutStackChildren();
+        } else {
+            this._icon.icon_size = size;
+            this._icon.set_size(size, size);
+        }
+        this._alignImage();
+    }
+
+    _alignImage() {
+        const image = this._stackBox ?? this._icon;
+        if (!this._aligned) {
+            image.set_translation(0, 0, 0);
+            const ratio = this._iconSize / this._imageSize;
+            image.set_scale(ratio, ratio);
+            return;
+        }
+        const size = this._iconSize;
+        // Align the resting image to whole stage pixels without quantizing
+        // pointer motion, the badge or the glass beneath it.
+        const x = (this._cfg.vertical ? this._cross : this._along) + this._pivotX * size * (1 - this._tSx);
+        const y = (this._cfg.vertical ? this._along : this._cross) + this._pivotY * size * (1 - this._tSy);
+        image.set_translation((Math.round(x) - x) / this._tSx, (Math.round(y) - y) / this._tSy, 0);
+        image.set_scale(1 / this._tSx, 1 / this._tSy);
+    }
+
+    settleIcon() {
+        if (this._aligned) return;
+        this._aligned = true;
+        const size = Math.max(1, Math.round(this._iconSize * this._tSx));
+        if (size !== this._imageSize) this._sizeIcon(size);
+        else this._alignImage();
+    }
+
+    updateEntry(entry, cfg) {
+        this.entry = entry;
+        this._cfg = cfg;
+
+        if (!sameIcon(this._icon.gicon, entry.gicon))
+            this._icon.gicon = entry.gicon;
+
+        const uri = entry.stackIcon ? entry.uri : null;
+        if (uri !== this._stackBuiltUri) {
+            this._clearStackPreview();
+            if (uri) this.refreshStackPreview();
+        }
+
+        this._updateIndicators();
+        this._updateBadge();
+        this._updateAccessibleName();
+    }
+
+    async refreshStackPreview(cfgOverride = null) {
+        if (cfgOverride) this._cfg = cfgOverride;
+        const { stackIcon, uri } = this.entry;
+        if (!stackIcon || !uri) return;
+        this._stackCancellable?.cancel();
+        const cancellable = new Gio.Cancellable();
+        this._stackCancellable = cancellable;
+        this._stackBuiltUri = uri;
+        try {
+            const { files, error } = await enumerateRecent(Gio.File.new_for_uri(uri),
+                cancellable, this._cfg.downloadsSort ?? 'newest', STACK_LAYERS.length);
+            if (cancellable.is_cancelled() || !this.get_stage()) return;
+            if (!error && files.length) this._renderStackPreview(files);
+            else this._clearStackPreview(error ? null : uri);
+        } catch (e) {
+            if (!cancellable.is_cancelled()) logError(e, 'DockItem.refreshStackPreview');
+        } finally {
+            if (this._stackCancellable === cancellable)
+                this._stackCancellable = null;
+        }
+    }
+
+    _clearFadingStack() {
+        const old = this._fadingStack;
+        if (!old) return;
+        this._fadingStack = null;
+        old.remove_all_transitions();
+        old.destroy();
+    }
+
+    _renderStackPreview(files) {
+        const thumbs = files.map(thumbnailUriForFileInfo);
+        const sig = files.map((f, i) => f.get_name() + '\0' + (thumbs[i] ?? '')).join('\0');
+        if (sig === this._stackSig && this._stackBox) return;
+        this._stackSig = sig;
+
+        // Keep at most one outgoing deck during bursts of changes.
+        this._clearFadingStack();
+        const animate = this._stackBox && this.mapped && animationsEnabled();
+        if (animate) {
+            const old = this._stackBox;
+            this._fadingStack = old;
+            this._stackBox = null;
+            old.ease({
+                opacity: 0,
+                duration: 135,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                onComplete: () => this._clearFadingStack(),
+            });
+        } else {
+            this._stackBox?.destroy_all_children();
+        }
+
+        if (!this._stackBox) {
+            this._stackBox = new St.Widget({
+                style_class: 'aqua-stack-icon',
+                reactive: false,
+                clip_to_allocation: false,
+                layout_manager: new Clutter.FixedLayout(),
+            });
+            this._visual.insert_child_above(this._stackBox, this._fadingStack ?? this._icon);
+        }
+
+        // Draw back-to-front so the newest file sits crisp in front
+        const cards = [];
+        for (let i = files.length - 1; i >= 0; i--) {
+            const slot = STACK_LAYERS[STACK_LAYERS.length - 1 - i];
+            const card = thumbs[i]
+                ? new St.Widget({ style_class: 'aqua-stack-photo-card' })
+                : createIcon({ gicon: iconForFileInfo(files[i]), style_class: 'aqua-stack-file-icon' });
+            card._thumbUri = thumbs[i];
+            card._slot = slot;
+            card.opacity = slot.opacity;
+            this._stackBox.add_child(card);
+            cards.push(card);
+        }
+
+        this._icon.hide();
+        this._syncPress(true);
+        this._sizeIcon(this._imageSize);
+
+        if (animate && cards.length > 0) {
+            const dropPx = Math.round(this._iconSize * 0.16);
+            for (let k = 0; k < cards.length; k++) {
+                const card = cards[k];
+                const isFront = k === cards.length - 1;
+                const targetOp = card._slot?.opacity ?? 255;
+                card.opacity = 0;
+                card.translation_y = isFront ? -dropPx : Math.round(dropPx * 0.42);
+                card.ease({
+                    opacity: targetOp,
+                    translation_y: 0,
+                    duration: isFront ? 210 : 170,
+                    delay: isFront ? 0 : k * 10,
+                    mode: isFront ? Clutter.AnimationMode.EASE_OUT_QUINT : Clutter.AnimationMode.EASE_OUT_CUBIC,
                 });
-            },
-        });
+            }
+        }
+    }
+
+    _layoutStackChildren() {
+        if (!this._stackBox) return;
+        const rs = this._imageSize;
+        this._stackBox.set_size(rs, rs);
+
+        for (const card of this._stackBox.get_children()) {
+            const slot = card._slot;
+            if (!slot) continue;
+            let sz = Math.max(1, Math.round(rs * slot.scale));
+            if (card._thumbUri) {
+                // Match the visible body of a folder icon within its padded canvas.
+                sz = Math.max(1, Math.round(sz * 0.84));
+                const r = Math.max(6, Math.round(sz * 0.16));
+                const bw = Math.max(1, Math.round(rs / 48));
+                card.set_style(
+                    `background-image: url("${card._thumbUri}"); ` +
+                    `background-size: cover; border-radius: ${r}px; border-width: ${bw}px;`
+                );
+            } else {
+                card.icon_size = sz;
+            }
+            card.set_size(sz, sz);
+            card.set_pivot_point(0.5, 0.5);
+            card.rotation_angle_z = slot.rot;
+            card.set_position(
+                Math.round((rs - sz) * 0.5 + rs * slot.dx),
+                Math.round((rs - sz) * 0.5 + rs * slot.dy)
+            );
+        }
+    }
+
+    _clearStackPreview(uri = null) {
+        this._stackCancellable?.cancel();
+        this._stackCancellable = null;
+        this._stackBuiltUri = uri;
+        this._stackSig = '';
+        this._clearFadingStack();
+        if (this._stackBox) {
+            this._stackBox.destroy();
+            this._stackBox = null;
+            this._sizeIcon(this._imageSize);
+        }
+        this._icon.show();
+        this._syncPress(true);
+    }
+
+    // Update only changed channels to avoid redundant actor invalidations.
+    applyTransform(scale, along, lift, bounce, bounceSx, bounceSy) {
+        const sx = scale * bounceSx;
+        const sy = scale * bounceSy;
+        const cross = this._cfg.position === 'left' ? lift + bounce : -(lift + bounce);
+        const resized = Math.abs(sx - this._tSx) > 1e-4 || Math.abs(sy - this._tSy) > 1e-4;
+        const moved = Math.abs(along - this._along) > 1e-4;
+        const lifted = Math.abs(cross - this._cross) > 1e-4;
+        if (!resized && !moved && !lifted) return;
+
+        const aligned = this._aligned;
+        this._aligned = false;
+        const peak = resized && scale * this._iconSize > this._imageSize + 1 && animationsEnabled()
+            ? Math.round(this._iconSize * this._cfg.zoomMax) : this._imageSize;
+        if (peak > this._imageSize) this._sizeIcon(peak);
+        else if (aligned) this._alignImage();
+
+        if (resized) {
+            this._tSx = sx;
+            this._tSy = sy;
+            this._visual.set_scale(sx, sy);
+        }
+        if (moved) {
+            this._along = along;
+            if (this._cfg.vertical) this.translation_y = along;
+            else this.translation_x = along;
+        }
+        if (lifted) {
+            this._cross = cross;
+            if (this._cfg.vertical) this._visual.translation_x = cross;
+            else this._visual.translation_y = cross;
+        }
+    }
+
+    _updateIndicators() {
+        const entry = this.entry;
+        const cfg = this._cfg;
+        const running = Boolean(entry && entry.kind === 'app' && entry.running);
+
+        if (!running) {
+            if (!this._lastIndKey) return;
+            this._lastIndKey = '';
+            showMark(this._indicatorBox, false);
+            return;
+        }
+
+        const winCount = cfg.showWindowCount ? Math.max(1, entry.windowCount || 1) : 1;
+        const style = cfg.indicatorStyle || 'dot';
+        const color = cfg.highContrast ? '#ffffff' : (cfg.indicatorColor || 'rgba(255,255,255,0.88)');
+        const baseDotSize = cfg.indicatorSize ?? (this._geom?.dotSize ?? 4);
+        const dockH = this._geom?.dockH ?? cfg.dockH ?? (this._iconSize + 18);
+        const crossOff = this._geom?.iconCrossOffset ?? Math.round((dockH - this._iconSize) * 0.5);
+        const key = `${style}|${winCount}|${baseDotSize}|${color}|${cfg.position}|${this._iconSize}|${dockH}|${crossOff}`;
+        if (key === this._lastIndKey) return;
+        if (!this._indicatorBox) {
+            this._indicatorBox = new St.BoxLayout({style_class: 'aqua-indicator-box', visible: false});
+            this._indicatorBox.set_pivot_point(0.5, 0.5);
+            this.add_child(this._indicatorBox);
+        }
+        const entering = !this._lastIndKey;
+        this._lastIndKey = key;
+
+        const m = indicatorLayout(style, winCount, baseDotSize, this._iconSize - 6);
+        const vert = cfg.vertical;
+        this._indicatorBox.orientation = vert
+            ? Clutter.Orientation.VERTICAL
+            : Clutter.Orientation.HORIZONTAL;
+        this._indicatorBox.get_layout_manager().set_spacing(m.gap);
+
+        const glowCss = m.glow ? ` box-shadow: 0 0 ${Math.max(5, m.w + 3)}px ${color};` : '';
+        const dotCss = `background-color: ${color}; border-radius: ${m.radius}px;${glowCss}`;
+
+        const dots = this._indicatorBox.get_children();
+        for (let i = m.count; i < dots.length; i++) dots[i].destroy();
+        for (let i = 0; i < m.count; i++) {
+            const dot = dots[i] ?? new St.Widget({style_class: 'aqua-dot'});
+            dot.set_size(vert ? m.h : m.w, vert ? m.w : m.h);
+            dot.set_style(dotCss);
+            if (!dots[i]) this._indicatorBox.add_child(dot);
+        }
+
+        // Center the indicator inside the screen-facing pill margin.
+        const totalAlong = m.count * m.w + (m.count - 1) * m.gap;
+        const pillRimGap = 5;
+        if (cfg.position === 'left') {
+            // Pill starts at -crossOff relative to icon left; dot sits pillRimGap inside left rim
+            const dx = -crossOff + pillRimGap;
+            this._indicatorBox.set_position(Math.round(dx), Math.round((this._iconSize - totalAlong) * 0.5));
+        } else if (cfg.position === 'right') {
+            // Pill ends at (dockH - crossOff) relative to icon left; dot sits pillRimGap inside right rim
+            const dx = (dockH - crossOff) - pillRimGap - m.h;
+            this._indicatorBox.set_position(Math.round(dx), Math.round((this._iconSize - totalAlong) * 0.5));
+        } else {
+            // Pill bottom is at (dockH - crossOff) relative to icon top; dot sits pillRimGap inside bottom rim
+            const dy = (dockH - crossOff) - pillRimGap - m.h;
+            this._indicatorBox.set_position(Math.round((this._iconSize - totalAlong) * 0.5), Math.round(dy));
+        }
+        if (entering) showMark(this._indicatorBox, true);
+    }
+
+    _updateBadge() {
+        const count = this.entry?.badgeCount ?? 0;
+        const cfg = this._cfg;
+        if (!cfg?.showBadges || count <= 0) {
+            if (this._lastBadgeKey) showMark(this._badge, false);
+            this._lastBadgeKey = '';
+            return;
+        }
+
+        const text = count > 99 ? '99+' : String(count);
+        const bg = cfg.highContrast ? '#e01b24' : (cfg.badgeColor || 'rgba(255,59,48,1.0)');
+        const fg = cfg.highContrast ? '#ffffff' : (cfg.badgeTextColor || '#ffffff');
+        const minH = Math.max(16, Math.round(this._iconSize * (50 / 128)));
+        const fontPx = Math.max(10, Math.round(minH * 0.56 * Math.min(1.25, cfg.interfaceTextScale ?? 1)));
+        const key = `${text}|${bg}|${fg}|${fontPx}|${minH}|${this._iconSize}`;
+        if (key === this._lastBadgeKey) return;
+        const entering = !this._lastBadgeKey;
+        const changed = this._badgeLabel && text !== this._badgeLabel.text;
+        this._lastBadgeKey = key;
+
+        if (!this._badge) {
+            this._badgeLabel = new St.Label({
+                style_class: 'aqua-badge-label',
+                reactive: false,
+                x_align: Clutter.ActorAlign.CENTER,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            this._badge = new St.Bin({
+                style_class: 'aqua-badge',
+                visible: false,
+                reactive: false,
+                x_align: Clutter.ActorAlign.CENTER,
+                y_align: Clutter.ActorAlign.CENTER,
+                child: this._badgeLabel,
+            });
+            this._badge.set_pivot_point(1, 0);
+            this._badgeLabel.set_pivot_point(0.5, 0.5);
+            this._visual.add_child(this._badge);
+        }
+
+        const singleChar = text.length === 1;
+        this._badgeLabel.text = text;
+        this._badgeLabel.set_style(`color: ${fg}; font-size: ${fontPx}px;`);
+        this._badge.set_style(
+            `background-color: ${bg}; min-width: ${minH}px; height: ${minH}px; ` +
+            `border-radius: ${Math.ceil(minH * 0.5)}px; ` +
+            `padding: ${singleChar ? '0px' : '0px 6px'};`
+        );
+        this._badge.set_size(-1, -1);
+        const [, natW] = this._badge.get_preferred_width(-1);
+        const w = singleChar ? minH : Math.max(minH, Math.ceil(natW));
+        this._badge.set_size(w, minH);
+        this._badge.set_position(
+            Math.round(this._iconSize * 1.01 - w),
+            Math.round(-this._iconSize * 0.02)
+        );
+        if (entering) showMark(this._badge, true);
+        else if (changed && this._badge.mapped && animationsEnabled() && !this._badgeLabel.get_transition('scale-x')) {
+            this._badgeLabel.set_scale(0.9, 0.9);
+            this._badgeLabel.ease({scale_x: 1, scale_y: 1, duration: 130, mode: Clutter.AnimationMode.EASE_OUT_CUBIC});
+        }
+    }
+
+    _updateAccessibleName() {
+        const entry = this.entry;
+        if (!entry) return;
+        if (!this._cfg?.announceItemStatus || entry.kind !== 'app') {
+            this.accessible_name = entry.name ?? '';
+            return;
+        }
+        const parts = [entry.name ?? ''];
+        if (entry.running) {
+            const w = Math.max(1, entry.windowCount || 1);
+            parts.push(format(ngettext('%d open window', '%d open windows', w), w));
+        }
+        if (entry.badgeCount > 0) {
+            parts.push(format(
+                ngettext('%d notification', '%d notifications', entry.badgeCount),
+                entry.badgeCount
+            ));
+        }
+        this.accessible_name = parts.join(', ');
+    }
+
+    stopAllAnimations() {
+        this._syncPress(true);
+        try { this.remove_all_transitions(); } catch {}
+        this.opacity = this._dragging ? 0 : 255;
+        this._visual?.remove_all_transitions();
+        this.set_scale(1, 1);
+        showMark(this._indicatorBox, Boolean(this._lastIndKey), false);
+        showMark(this._badge, Boolean(this._lastBadgeKey), false);
+        this._badgeLabel?.remove_all_transitions();
+        this._badgeLabel?.set_scale(1, 1);
+        if (this._stackBox) {
+            for (const c of this._stackBox.get_children()) {
+                try {
+                    c.remove_all_transitions();
+                    c.translation_y = 0;
+                    c.opacity = c._slot?.opacity ?? 255;
+                } catch {}
+            }
+        }
+        this._clearFadingStack();
+    }
+
+    destroy() {
+        this.stopAllAnimations();
+        this._stackCancellable?.cancel();
+        this._stackCancellable = null;
+        super.destroy();
     }
 });
